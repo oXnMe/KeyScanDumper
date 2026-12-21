@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeyScanDumper
-// @namespace    https://greasyfork.org/users/1609253
-// @version      1.3.3
+// @namespace    https://github.com/oXnMe/KeyScanDumper
+// @version      1.3.4
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe
 // @license      MIT
@@ -9,7 +9,7 @@
 // @match        https://www.humblebundle.com/*
 // @match        https://www.dailyindiegame.com/*
 // @match        https://dailyindiegame.com/*
-// @icon         https://store.steampowered.com/favicon.ico
+// @icon         https://raw.githubusercontent.com/oXnMe/KeyScanDumper/main/assets/icon.png
 // @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
