@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeyScanDumper
 // @namespace    https://github.com/oXnMe/KeyScanDumper
-// @version      1.3.5
+// @version      1.3.6
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe
 // @license      MIT
@@ -4737,7 +4737,7 @@
 
     /* ===== 详情页 DOM 操作（F站） ===== */
     const BTN_TEXT = (b) => ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
-    const NOT_REVEAL_RE = /download|下载|pdf|帮助|help|支持|support|优惠券|優惠券|折扣|coupon|voucher/i;
+    const NOT_REVEAL_RE = /download|下载|pdf|帮助|help|支持|support|优惠券|優惠券|折扣|coupon|voucher|redeem on|在\s*steam|copy|复制|複製/i;
     const REVEAL_RE = /reveal|显示|揭示|获取|獲取|密钥|密鑰/i;
 
     function pickRevealButton(kc) {
@@ -4785,6 +4785,35 @@
             }
         }
         return marked;
+    }
+
+    function fillKeysFromDom() {
+        const byName = new Map();
+        for (const kc of Array.from(document.querySelectorAll('.key-container'))) {
+            const input = kc.querySelector('input.key-input-field, input[aria-label="reveal-key"], input[aria-label*="key" i]');
+            const val = input ? String(input.value || '').trim() : '';
+            if (!val || !looksLikeKey(val)) continue;
+            const host = kc.closest('article, .order-item-details-container') || kc.parentElement;
+            const nameEl = host && host.querySelector('.game-name, h4, h3');
+            const nm = nameEl ? String(nameEl.textContent || '').trim() : '';
+            if (!nm) continue;
+            if (!byName.has(nm)) byName.set(nm, []);
+            byName.get(nm).push(val);
+        }
+        if (!byName.size) return 0;
+        const used = new Set(state.rows.map((r) => r.key).filter(Boolean));
+        let filled = 0;
+        for (const r of state.rows) {
+            if (r.redeemable === false || r.key) continue;
+            const list = byName.get(r.name);
+            if (!list || !list.length) continue;
+            const hit = list.find((k) => !used.has(k));
+            if (!hit) continue;
+            r.key = hit;
+            used.add(hit);
+            filled++;
+        }
+        return filled;
     }
 
     /* ===== 状态 ===== */
@@ -4887,7 +4916,10 @@
         if (epoch !== routeEpoch) return false;
 
         state.rows = rows;
-        if (SITE.dom && route.type === 'detail') markNonKeyRowsFromDom();
+        if (SITE.dom && route.type === 'detail') {
+            markNonKeyRowsFromDom();
+            fillKeysFromDom();
+        }
         state.scannedScope = state.scope;
         state.scannedRoute = routeKey(route);
         return true;
@@ -4976,6 +5008,72 @@
         log('刮取完成：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : ''));
     }
 
+    async function syncOrderAfterDomReveal(route, epoch, hadKey, clickedCount) {
+        const expected = Math.min(revealableRows().length, hadKey.size + clickedCount);
+        const fast = CONFIG.domRevealWait < 100;
+        const pollMs = fast ? Math.max(20, CONFIG.domRevealWait) : Math.max(350, Math.min(CONFIG.domRevealWait, 800));
+        const domStepMs = fast ? 20 : 200;
+        const stallMs = fast ? Math.max(60, CONFIG.domRevealWait * 3) : Math.max(3000, CONFIG.domRevealWait * 4);
+        const maxMs = fast ? Math.max(300, clickedCount * 100) : Math.max(10000, Math.min(45000, clickedCount * 2000));
+
+        const startedAt = Date.now();
+        let lastProgressAt = startedAt;
+        let lastDomRemain = clickedCount;
+        let lastGot = hadKey.size;
+
+        await sleep(CONFIG.domRevealWait);
+        if (epoch !== routeEpoch) return;
+
+        let domRemain = collectRevealButtons().length;
+        if (domRemain < lastDomRemain) {
+            lastDomRemain = domRemain;
+            lastProgressAt = Date.now();
+            while (domRemain > 0 && epoch === routeEpoch) {
+                const now = Date.now();
+                if (now - startedAt >= maxMs || now - lastProgressAt >= stallMs) break;
+                setStatus('等待刮开 ' + Math.max(0, clickedCount - domRemain) + '/' + clickedCount + '…');
+                await sleep(domStepMs);
+                if (epoch !== routeEpoch) return;
+                const nextRemain = collectRevealButtons().length;
+                if (nextRemain < domRemain) {
+                    domRemain = nextRemain;
+                    lastProgressAt = Date.now();
+                }
+            }
+        }
+
+        let apiStallAt = Date.now();
+        while (epoch === routeEpoch) {
+            const order = await apiFetch(API.detail(route.orderId));
+            if (epoch !== routeEpoch) return;
+            state.rows = extractRows(order);
+            markNonKeyRowsFromDom();
+            fillKeysFromDom();
+            state.scannedScope = state.scope;
+            state.scannedRoute = routeKey(route);
+            state.freshRows = state.rows.filter((r) => r.key && !hadKey.has(rowKey(r)));
+
+            const got = revealedCount();
+            const pending = pendingRows().length;
+            renderStatus();
+            renderDetail();
+
+            if (pending === 0 || got >= expected) break;
+
+            const now = Date.now();
+            const curDomRemain = collectRevealButtons().length;
+            if (got > lastGot || curDomRemain < lastDomRemain) {
+                lastGot = got;
+                lastDomRemain = Math.min(lastDomRemain, curDomRemain);
+                apiStallAt = now;
+            }
+            if (now - startedAt >= maxMs || now - apiStallAt >= stallMs) break;
+
+            setStatus('同步已刮 Key ' + got + '/' + revealableRows().length + '…');
+            await sleep(pollMs);
+        }
+    }
+
     async function doRedeem() {
         if (hbPurRun) { hbPurAbort = true; setStatus('正在停止'); log('正在停止当前任务'); return; }
         if (state.busy) { log('已有任务在执行，请稍候'); return; }
@@ -5026,19 +5124,14 @@
                 if (btns.length) {
                     const hadKey = new Set(state.rows.filter((r) => r.key).map(rowKey));
                     log('点击页面 Reveal 按钮 ' + btns.length + ' 个…');
-                    setStatus('点击 Reveal ' + btns.length + ' 个…');
-                    for (const b of btns) {
-                        try { b.click(); } catch (e) {}
-                        await sleep(60);
+                    for (let i = 0; i < btns.length; i++) {
+                        if (epoch !== routeEpoch) return;
+                        setStatus('点击 Reveal ' + (i + 1) + '/' + btns.length + '…');
+                        try { btns[i].click(); } catch (e) {}
+                        if (i < btns.length - 1) await sleep(60);
                     }
-                    await sleep(CONFIG.domRevealWait);
-                    const order = await apiFetch(API.detail(route.orderId));
+                    await syncOrderAfterDomReveal(route, epoch, hadKey, btns.length);
                     if (epoch !== routeEpoch) return;
-                    state.rows = extractRows(order);
-                    markNonKeyRowsFromDom();
-                    state.scannedScope = state.scope;
-                    state.scannedRoute = routeKey(route);
-                    state.freshRows = state.rows.filter((r) => r.key && !hadKey.has(rowKey(r)));
                     log(scanSummary());
                     return;
                 }
