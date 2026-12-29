@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeyScanDumper
 // @namespace    https://greasyfork.org/users/1609253
-// @version      1.3.8
+// @version      1.3.9
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe
 // @license      MIT
@@ -2840,6 +2840,7 @@
     const hbLibNoKey = (r) => !hbLibKey(r) && r.note === HB_NOKEY_NOTE;
     const hbLibTodo = (r) => hbLibNeeds(r) || hbLibNoKey(r);
     const hbLibExpired = (r) => !hbLibKey(r) && r.note === HB_EXPIRED_NOTE;
+    const hbLibCounted = (r) => hbLibKey(r) || (r && r.park === 'redeemed') || hbLibExpired(r);
     const hbLibName = (r) => String((r && r.bundle) || '未分组');
 
     function hbLibIndex(force) {
@@ -2864,8 +2865,9 @@
             const hasKey = hbLibKey(r);
             const isNoKey = !hasKey && r.note === HB_NOKEY_NOTE;
             const isExpired = !hasKey && r.note === HB_EXPIRED_NOTE;
+            const isGot = hasKey || r.park === 'redeemed' || isExpired;
             const isNeed = !hasKey && r.redeemable !== false && !isNoKey && r.park !== 'claim';
-            if (hasKey) got++;
+            if (isGot) got++;
             if (isNeed) need++;
             if (isNoKey) nokey++;
             if (isExpired) expired++;
@@ -2880,7 +2882,7 @@
                 byName.set(name, g);
             }
             g.rows.push(r);
-            if (hasKey) g.got++;
+            if (isGot) g.got++;
             if (isNoKey) g.nokey++;
             if (isNeed) g.need++;
             if (!g.dd && g.packId && r.pack === g.packId) g.dd = true;
@@ -4117,7 +4119,7 @@
             || String(x).localeCompare(String(y)));
         const html = names.map((p) => {
             const list = groups.get(p);
-            const gotN = list.filter((r) => hbLibKey(r) || r.park === 'redeemed').length;
+            const gotN = list.filter(hbLibCounted).length;
             return '<div class="ksd-lib-plat"><span class="ksd-plat-pill ksd-plat-' + hbLibPlatSlug(p) + '">'
                 + escapeHtml(p) + '</span><em>' + gotN + '/' + list.length + '</em></div>'
                 + list.map(hbLibRowHtml).join('');
