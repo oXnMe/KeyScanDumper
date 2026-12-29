@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeyScanDumper
 // @namespace    https://github.com/oXnMe/KeyScanDumper
-// @version      1.3.7
+// @version      1.3.8
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe
 // @license      MIT
@@ -575,7 +575,8 @@
     const HB_REGION_RE = /您所在地区|地区.{0,12}(?:不可用|无法|不支持|不能)|(?:not available|unavailable) in your (?:region|country)/i;
     const HB_NOKEY_RE = /暂时(?:不可用|缺货|无货|无法提供|无法兑换)|temporarily (?:unavailable|out of stock)|apologi[sz]e for the delay/i;
     const HB_EXPIRED_RE = /密钥已于[^。\n]{0,24}过期|密钥已过期|key (?:has )?expired/i;
-    const HB_REDEEMED_RE = /Redeemed on|Already redeemed|已在.{0,12}兑换|已兑换|已领取/i;
+    const HB_REDEEMED_RE = /Redeemed on|Already redeemed|Claimed on|已在.{0,24}兑换|已兑换|已领取/i;
+    const HB_HELP_BTN_RE = /如何兑换|兑换说明|兑换指南|how to redeem|redemption instructions|redeem instructions/i;
     const HB_COUPON_RE = /coupon|voucher|优惠券|折扣券/i;
     const HB_KEY_TTL = 600000;
     let hbNewCache = false;
@@ -706,7 +707,9 @@
     }
 
     function hbCardBtn(el) {
-        if (!el || !HB_BTN_RE.test(String(el.textContent || ''))) return false;
+        const t = String((el && el.textContent) || '').trim();
+        if (!t || !HB_BTN_RE.test(t)) return false;
+        if (HB_HELP_BTN_RE.test(t) || HB_REDEEMED_RE.test(t)) return false;
         return !(el.closest && el.closest('#ksd-panel,#ksd-lib,#ksd-settings,#ksd-confirm'));
     }
 
@@ -756,15 +759,28 @@
         return hbPlatName(r && r.type) || '其他';
     }
 
+    function hbEntRedeemed(e) {
+        if (!e || typeof e !== 'object') return false;
+        const rd = (e.redemptionData && typeof e.redemptionData === 'object') ? e.redemptionData : {};
+        if (e.isRedeemed === true || e.redeemed === true) return true;
+        if (rd.isRedeemed === true || rd.redeemed === true) return true;
+        if (rd.redeemedAt || rd.redeemedOn || rd.redeemed_at || rd.redeemedDate) return true;
+        const st = String(rd.status || e.redemptionStatus || e.status || '').toLowerCase();
+        if (st === 'redeemed' || st === 'claimed') return true;
+        const txt = String(rd.statusText || rd.message || rd.label || rd.redeemedMessage || '');
+        if (txt && HB_REDEEMED_RE.test(txt)) return true;
+        return false;
+    }
+
     function hbRedeemedIn(el) {
         if (!el || !el.closest) return false;
         let n = el;
-        for (let i = 0; i < 3 && n; i++) {
+        for (let i = 0; i < 6 && n; i++) {
             let links = 0;
             try { links = n.querySelectorAll('a[href*="/home/library/content/"]').length; } catch (e) { links = 0; }
             if (links > 1) return false;
             const t = String(n.textContent || '').replace(/\s+/g, ' ').trim();
-            if (t.length <= 200 && HB_REDEEMED_RE.test(t)) return true;
+            if (t.length <= 600 && HB_REDEEMED_RE.test(t)) return true;
             n = n.parentElement;
         }
         return false;
@@ -817,7 +833,7 @@
         const fallback = String((a && a.textContent) || '').replace(/\s+/g, ' ').trim();
         const name = String(e.title || '').trim() || fallback.slice(0, 80);
         const platOf = hbPlatOf(e, el || a);
-        const park = key ? '' : hbParkOf(platOf, e.type, el || a, name);
+        const park = key ? '' : (hbEntRedeemed(e) ? 'redeemed' : hbParkOf(platOf, e.type, el || a, name));
         let note = HB_PARK_NOTE[park] || '';
         let redeemable = !park && !e.outOfStock && !e.expired;
         if (!key && !park) {
@@ -1424,7 +1440,8 @@
     function hbPurMerge(dst, src) {
         if (!dst || !src) return dst;
         if (!dst.key && src.key) dst.key = src.key;
-        if (src.park && !src.key && !dst.key && !dst.park) {
+        if (src.park && !src.key && !dst.key
+            && (!dst.park || (dst.park === 'claim' && (src.park === 'redeemed' || src.park === 'gone')))) {
             dst.park = src.park;
             dst.note = src.note || HB_PARK_NOTE[src.park] || '';
             dst.redeemable = false;
@@ -1847,10 +1864,10 @@
                 let el = node.parentElement;
                 for (let i = 0; i < 6 && el; i++) {
                     const cnt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (cnt.length > 600) break;
-                    const btn = el.querySelector ? el.querySelector('button') : null;
+                    if (cnt.length > 900) break;
+                    const btns = el.querySelectorAll ? Array.from(el.querySelectorAll('button')) : [];
                     const mark = HB_REDEEMED_RE.test(cnt) || /No Content/i.test(cnt)
-                        || (btn && /兑换|Redeem|Claim|领取|获取/i.test(String(btn.textContent || '')));
+                        || btns.some(hbCardBtn);
                     if (mark) {
                         if (cnt.length < bestLen) { bestLen = cnt.length; best = el; }
                         break;
@@ -2192,18 +2209,22 @@
     async function hbPurProbeClaim(id) {
         const row = hbPur.rows.find((r) => r.id === id);
         if (!row || row.park !== 'claim') return false;
+        if (typeof window.__ksdPurProbeClaim === 'function') {
+            return !!(await window.__ksdPurProbeClaim(id));
+        }
         const fr = hbPurFrame();
         const doc = () => { try { return fr.contentDocument; } catch (e) { return null; } };
         const at = () => { try { return String(fr.contentWindow.location.pathname || ''); } catch (e) { return ''; } };
         const open = async (p) => {
             const url = HB + p;
             const want = String(p).split('?')[0];
-            if (hbPurFrUrl === url && at() === want) return;
+            if (hbPurFrUrl === url && at().replace(/\/+$/, '').toLowerCase() === want.replace(/\/+$/, '').toLowerCase()) return;
             hbPurFrUrl = '';
             await hbFrameLoad(fr, url, 20000);
             hbPurFrUrl = url;
         };
-        let path = (row.path && HB_CONTENT_RE.test(row.path)) ? row.path : hbPurPathOf(id, false);
+        let path = (row.reveal && HB_CONTENT_RE.test(row.reveal)) ? row.reveal
+            : ((row.path && HB_CONTENT_RE.test(row.path)) ? row.path : hbPurPathOf(id, false));
         await open(path);
         try {
             if (HB_GROUP_RE.test(path)) {
@@ -2225,9 +2246,9 @@
                 return !!hbButtonFor(id, d) || !!hbNameBox(d, nm);
             }, 15000);
         } catch (e) {}
-        const now = at();
-        const want = String(path).split('?')[0];
-        if (!HB_CONTENT_RE.test(now) || (want && now !== want)) return false;
+        const now = at().replace(/\/+$/, '');
+        const want = String(path).split('?')[0].replace(/\/+$/, '');
+        if (!HB_CONTENT_RE.test(now) || (want && now.toLowerCase() !== want.toLowerCase())) return false;
         const stateOf = hbItemStateIn(doc(), id, row.name);
         if (stateOf === 'redeemed' || stateOf === 'gone') {
             hbPurPark(id, stateOf, true, HB_PROBE_REV);
@@ -2919,6 +2940,7 @@
     function hbLibTone(r) {
         if (hbLibKey(r)) return r.note === HB_EXPIRED_NOTE ? 'warn' : 'ok';
         if (hbLibNoKey(r)) return 'bad';
+        if (r.park === 'redeemed') return 'ok';
         if (hbLibExpired(r) || r.park || r.redeemable === false) return 'dim';
         return 'warn';
     }
@@ -2975,9 +2997,12 @@
             hbPurMerge(old, it);
             if (it.path && !old.path) old.path = it.path;
             if (it.bundle && (!old.bundle || old.bundle === '未分组')) old.bundle = it.bundle;
-            if (it.redeemable !== undefined) old.redeemable = it.redeemable;
-            if (it.note) old.note = it.note;
-            else if (!old.key && !hbLibKey(it)) old.note = '';
+            const keepParked = !old.key && !hbLibKey(it) && (old.park === 'redeemed' || old.park === 'gone');
+            if (!keepParked) {
+                if (it.redeemable !== undefined) old.redeemable = it.redeemable;
+                if (it.note) old.note = it.note;
+                else if (!old.key && !hbLibKey(it)) old.note = '';
+            }
         }
     }
 
@@ -3152,6 +3177,8 @@
                 if (re) log('复查 ' + re + ' 页未刮/缺Key 条目');
                 const n = await hbLibExpandAll(epoch);
                 if (n) log('展开包内共 ' + n + ' 个条目');
+                const pr = await hbLibProbeClaims(epoch);
+                if (pr.checked) log('核对 ' + pr.checked + ' 个待领取：' + pr.hit + ' 个已兑换');
             }
             return ok;
         } catch (e) {
@@ -3411,6 +3438,11 @@
             return true;
         }
         if (hbButtonFor(id, d)) {
+            if (row.park === 'claim') {
+                row.note = HB_PARK_NOTE.claim;
+                row.redeemable = false;
+                return true;
+            }
             row.note = '';
             row.park = '';
             row.redeemable = true;
@@ -3418,6 +3450,11 @@
         }
         const st2 = hbItemStateIn(d, id, row.name);
         if (st2 === 'claim') {
+            if (row.park === 'claim') {
+                row.note = HB_PARK_NOTE.claim;
+                row.redeemable = false;
+                return true;
+            }
             row.note = '';
             row.park = '';
             row.redeemable = true;
@@ -3427,6 +3464,64 @@
             row.park = st2;
             row.note = HB_PARK_NOTE[st2] || '';
             row.redeemable = false;
+            return true;
+        }
+        return false;
+    }
+
+    async function hbLibProbeClaims(epoch, list) {
+        const todo = Array.isArray(list)
+            ? list.filter((r) => r && !hbLibKey(r) && r.park === 'claim')
+            : hbLibGames().filter((r) => !hbLibKey(r) && r.park === 'claim' && !hbProbeDone(r)).slice(0, 20);
+        if (!todo.length) return { checked: 0, hit: 0 };
+        let checked = 0;
+        let hit = 0;
+        for (let i = 0; i < todo.length; i++) {
+            if (hbLibAbort || (epoch !== undefined && epoch !== routeEpoch)) break;
+            await hbWaitVisible();
+            if (hbLibAbort || (epoch !== undefined && epoch !== routeEpoch)) break;
+            const row = hbPur.rows.find((r) => r.id === todo[i].id);
+            if (!row || hbLibKey(row) || row.park !== 'claim') continue;
+            setStatus('核对待领取 ' + (i + 1) + '/' + todo.length + ' · ' + String(row.name || '').slice(0, 16));
+            let changed = false;
+            try { changed = !!(await hbPurProbeClaim(row.id)); } catch (e) {}
+            if (changed) {
+                if (row.park === 'claim') hbPurPark(row.id, 'redeemed', true, HB_PROBE_REV);
+                hit++;
+                libHit(row.id, 'skip');
+            }
+            row.probed = 1;
+            row.probeRev = HB_PROBE_REV;
+            checked++;
+            hbLibDirty();
+            hbLibPatchRow(row.id);
+            hbPurSaveSoon();
+        }
+        if (checked) hbPurSave();
+        return { checked: checked, hit: hit };
+    }
+
+    function hbSyncCurrentContent() {
+        if (SITE.id !== 'humble' || !hbNewSite()) return false;
+        const m = HB_CONTENT_RE.exec(location.pathname.replace(/\/+$/, ''));
+        if (!m) return false;
+        const id = m[1].toLowerCase();
+        const row = hbPur.rows.find((r) => r.id === id);
+        if (!row || hbLibKey(row)) return false;
+        const key = hbKeysInDom(document)[0] || hbKeyFromProps(hbButtonFor(id, document));
+        if (key) {
+            row.key = key;
+            row.park = '';
+            row.note = '';
+            row.redeemable = true;
+            hbLibDirty();
+            hbPurSaveSoon();
+            return true;
+        }
+        if (row.park !== 'claim') return false;
+        const st = hbItemStateIn(document, id, row.name);
+        if (st === 'redeemed' || st === 'gone') {
+            hbPurPark(id, st, true, HB_PROBE_REV);
             return true;
         }
         return false;
@@ -3442,7 +3537,8 @@
         try {
             const todo = hbLibGames().filter((r) => hbLibName(r) === name && hbLibTodo(r))
                 .sort((x, y) => (hbLibNoKey(y) ? 1 : 0) - (hbLibNoKey(x) ? 1 : 0));
-            if (!todo.length) {
+            const claims = hbLibGames().filter((r) => hbLibName(r) === name && !hbLibKey(r) && r.park === 'claim');
+            if (!todo.length && !claims.length) {
                 log('这个包没有待刷新的条目');
                 libRep = null;
                 libSay('这个包没有待刷新的条目');
@@ -3502,8 +3598,14 @@
                 await hbLibExpandPack(b.packId, true, true, true);
                 hbLibPatchStats();
             }
+            let claimRes = { checked: 0, hit: 0 };
+            if (claims.length && !hbLibAbort) {
+                claimRes = await hbLibProbeClaims(routeEpoch, claims);
+                hbLibPatchStats();
+            }
             log('刷新完成：复查 ' + pages.length + ' 页'
-                + (loose.length ? ('、逐项 ' + loose.length + ' 个') : ''));
+                + (loose.length ? ('、逐项 ' + loose.length + ' 个') : '')
+                + (claimRes.checked ? ('、核对待领取 ' + claimRes.checked + ' 个（' + claimRes.hit + ' 个已兑换）') : ''));
         } finally {
             state.busy = false;
             hbPurSave();
@@ -4028,7 +4130,7 @@
             || String(x).localeCompare(String(y)));
         const html = names.map((p) => {
             const list = groups.get(p);
-            const gotN = list.filter(hbLibKey).length;
+            const gotN = list.filter((r) => hbLibKey(r) || r.park === 'redeemed').length;
             return '<div class="ksd-lib-plat"><span class="ksd-plat-pill ksd-plat-' + hbLibPlatSlug(p) + '">'
                 + escapeHtml(p) + '</span><em>' + gotN + '/' + list.length + '</em></div>'
                 + list.map(hbLibRowHtml).join('');
@@ -6483,6 +6585,7 @@
         renderStatus();
         renderDetail();
         syncInlineKeys();
+        hbSyncCurrentContent();
 
         const autoDetail = autoDetailRoute(route);
         if (autoDetail && !state.busy && state.scannedHref !== location.href) {
@@ -6567,7 +6670,7 @@
     digResume();
     hbPurResume();
     for (const ms of [1500, 4000, 8000, 15000, 25000]) {
-        setTimeout(() => { try { hbLibAutoRebuild(); } catch (e) {} }, ms);
+        setTimeout(() => { try { hbSyncCurrentContent(); hbLibAutoRebuild(); } catch (e) {} }, ms);
     }
 
     window.addEventListener('popstate', () => scheduleUI(50));
