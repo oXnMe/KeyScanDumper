@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         KeyScanDumper
-// @namespace    https://github.com/oXnMe/KeyScanDumper
+// @namespace    https://github.com/oXnMe
 // @version      1.3.9
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe

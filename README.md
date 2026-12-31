@@ -36,15 +36,15 @@
    * **Tampermonkey**：[Chrome](https://chrome.google.com/webstore/detail/dhdgffkkebhmkfjojejmpbldmpobfkfo) / [Edge](https://microsoftedge.microsoft.com/addons/detail/iikmkjmpaadaobahmlepeloendndfphd) / [Firefox](https://addons.mozilla.org/zh-CN/firefox/addon/tampermonkey/)
    * **脚本猫 (ScriptCat)**：[官网安装](https://docs.scriptcat.org/)
 2. 安装脚本：
-   * [Greasy Fork](https://greasyfork.org/zh-CN/scripts/598688-keyscandumper)
+   * [Greasy Fork](https://greasyfork.org/zh-CN/scripts/613947-keyscandumper)
    * [脚本猫 (ScriptCat)](https://scriptcat.org/zh-CN/script-show-page/9744)
-   * [GitHub Raw](https://raw.githubusercontent.com/oXnMe/KeyScanDumper/main/KeyScanDumper.user.js)（正式版；如需调试探针版见 [KeyScanDumper.debug.user.js](https://raw.githubusercontent.com/oXnMe/KeyScanDumper/main/KeyScanDumper.debug.user.js)，URL 附带 `?ksdprobe=1` 输出诊断探针）
+   * [GitHub Raw](https://raw.githubusercontent.com/oXnMe/steam-keyscan-dumper/main/KeyScanDumper.user.js)
 3. 打开 Fanatical / Humble Bundle / DailyIndieGame 对应订单或游戏库页面即可使用；点击「设置」可按站点开关功能、调整请求间隔或清理缓存（支持 `Ctrl/Cmd+S` 保存、`Esc` 关闭）。
 
 ---
 
 ## 更多
 
-如有显示异常、站点改版适配或其他 Bug，请提 [Issue](https://github.com/oXnMe/KeyScanDumper/issues)。
+如有显示异常、站点改版适配或其他 Bug，请提 [Issue](https://github.com/oXnMe/steam-keyscan-dumper/issues)。
 
 许可：[MIT](https://opensource.org/licenses/MIT)
