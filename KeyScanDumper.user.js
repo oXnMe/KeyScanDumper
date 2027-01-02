@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeyScanDumper
 // @namespace    https://github.com/oXnMe
-// @version      1.3.9
+// @version      1.3.10
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe
 // @license      MIT
@@ -120,7 +120,11 @@
     function resetConfig() {
         for (const k of PERSIST_KEYS) CONFIG[k] = CONFIG_DEFAULTS[k];
         saveConfig();
-        if (CONFIG.steamSessionId) STEAM.sessionId = CONFIG.steamSessionId;
+        STEAM.sessionId = CONFIG.steamSessionId || '';
+    }
+
+    function safeDecode(s) {
+        try { return decodeURIComponent(s); } catch (e) { return String(s || ''); }
     }
 
     loadConfig();
@@ -155,7 +159,7 @@
             let extra = '';
             try {
                 const t = await res.text();
-                if (t) extra = ' · ' + t.slice(0, 160);
+                if (t) extra = ' · ' + maskKeyLike(t).slice(0, 160);
             } catch (e) {}
             throw new Error('HTTP ' + res.status + extra);
         }
@@ -180,15 +184,22 @@
     ];
 
     function maskKeyLike(s) {
-        return String(s).replace(/\b[A-Z0-9]{4,}(?:-[A-Z0-9]{4,})+\b/g, '*****');
+        return String(s)
+            .replace(/\b[A-Za-z0-9]{4,}(?:-[A-Za-z0-9]{4,})+\b/g, '*****')
+            .replace(/\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{12,24}\b/g, '*****');
     }
 
     function looksLikeKey(v) {
-        const t = String(v === null || v === undefined ? '' : v).trim();
+        if (typeof v !== 'string') return false;
+        const t = v.trim();
         if (!t || t.length > 200) return false;
         if (/[\r\n]/.test(t)) return false;
         if (t.charAt(0) === '{' || t.charAt(0) === '[') return false;
         if (/<[a-z!/]|<\/(?:html|body|div|head|p)\b/i.test(t)) return false;
+        if (/\s/.test(t) && (REDEEM_FAIL_RE.some((p) => p[0].test(t))
+            || /^(?:error|failed|invalid|unauthorized|forbidden|rate limit|too many requests|internal server error|bad request|not found)\b/i.test(t))) {
+            return false;
+        }
         return true;
     }
 
@@ -215,7 +226,7 @@
         const hit = REDEEM_FAIL_RE.find((p) => p[0].test(flat));
         if (hit) return hit[1];
         const human = texts.find((t) => /\s/.test(t));
-        if (human) return '接口报错：' + human.slice(0, 120);
+        if (human) return '接口报错：' + maskKeyLike(human).slice(0, 120);
         return '返回里没有 Key：' + maskKeyLike(flat).slice(0, 120);
     }
 
@@ -234,6 +245,7 @@
                 onload: resolve,
                 onerror: () => reject(new Error('网络错误')),
                 ontimeout: () => reject(new Error('请求超时')),
+                onabort: () => reject(new Error('请求已中止')),
             });
         });
     }
@@ -308,7 +320,8 @@
                 throw new Error('HTTP ' + res.status);
             }
             let json = null;
-            try { json = JSON.parse(res.responseText); } catch (e) { throw new Error('返回无法解析'); }
+            try { json = JSON.parse(res.responseText); } catch (e) { STEAM.dropSession(); throw new Error('返回无法解析'); }
+            if (!json || typeof json !== 'object') { STEAM.dropSession(); throw new Error('返回格式异常'); }
             return { json: json, text: STEAM.resultText(json) };
         },
     };
@@ -326,10 +339,10 @@
 
         getRoute() {
             const p = location.pathname.replace(/\/+$/, '');
-            const locale = '(?:[A-Za-z]{2}(?:-[A-Za-z]{2})?\\/)?';
+            const locale = '(?:[A-Za-z]{2}(?:-[A-Za-z]{2,4})?\\/)?';
             if (new RegExp('/' + locale + 'orders$', 'i').test(p)) return { type: 'list' };
             const m = p.match(new RegExp('/' + locale + 'orders/([^/]+)$', 'i'));
-            if (m) return { type: 'detail', orderId: decodeURIComponent(m[1]) };
+            if (m) return { type: 'detail', orderId: safeDecode(m[1]) };
             return { type: 'other' };
         },
 
@@ -361,7 +374,7 @@
         },
 
         orderUrl(orderId) {
-            const m = location.pathname.match(/^\/([A-Za-z]{2}(?:-[A-Za-z]{2})?)(?:\/|$)/);
+            const m = location.pathname.match(/^\/([A-Za-z]{2}(?:-[A-Za-z]{2,4})?)(?:\/|$)/);
             const prefix = m ? '/' + m[1] : '';
             return location.origin + prefix + '/orders/' + encodeURIComponent(orderId);
         },
@@ -378,10 +391,11 @@
             const seen = new Set();
             const links = document.querySelectorAll('a[href*="/orders/"]');
             for (const a of Array.from(links)) {
+                if (a.closest && a.closest('#ksd-panel,#ksd-lib,#ksd-settings,#ksd-confirm')) continue;
                 const href = a.getAttribute('href') || '';
                 const m = href.match(/\/orders\/([^/?#]+)/);
                 if (!m) continue;
-                const id = decodeURIComponent(m[1]);
+                const id = safeDecode(m[1]);
                 if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
             }
             return ids;
@@ -514,7 +528,7 @@
         const pending = [];
         for (const r of state.rows) {
             const raw = (r && r.raw) || {};
-            if (!raw.choice || raw.chosen || r.key || raw.gamekey !== gamekey) continue;
+            if (!raw.choice || raw.chosen || r.key || r.redeemable === false || raw.gamekey !== gamekey) continue;
             pending.push(r);
         }
         if (!pending.length) return;
@@ -557,7 +571,7 @@
         log('选择 Choice 内容失败：' + (flat ? maskKeyLike(flat).slice(0, 100) : '接口没有返回内容'));
     }
 
-    const HB_KEY_RE = /^(?:[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){2,4}|(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{12,24})$/;
+    const HB_KEY_RE = /^(?:(?:[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){2,4}|(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){2,4})|(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{12,24})$/;
     const HB_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const HB_CONTENT_RE = /^\/home\/library\/content\/([0-9a-fA-F-]{8,})$/;
     const HB_BUNDLE_RE = /^\/home\/library\/([0-9a-fA-F-]{8,})$/;
@@ -826,7 +840,7 @@
         const platOf = hbPlatOf(e, el || a);
         const park = key ? '' : (hbEntRedeemed(e) ? 'redeemed' : hbParkOf(platOf, e.type, el || a, name));
         let note = HB_PARK_NOTE[park] || '';
-        let redeemable = !park && !e.outOfStock && !e.expired;
+        let redeemable = !!key || (!park && !e.outOfStock && !e.expired);
         if (!key && !park) {
             if (e.outOfStock) { note = HB_NOKEY_NOTE; redeemable = true; }
             else if (e.expired) { note = HB_EXPIRED_NOTE; redeemable = false; }
@@ -947,18 +961,19 @@
         const box = hbCardBox(a);
         if (!box) return null;
         const raw = String(box.textContent || '').replace(/\s+/g, ' ');
-        const low = raw.toLowerCase();
+        const clean = raw.replace(HB_EXPIRED_RE, ' ').replace(HB_NOKEY_RE, ' ').replace(/需要帮助.*$/, ' ').trim();
+        const low = clean.toLowerCase();
         let hit = false;
         for (const r of hbPur.rows || []) {
-            if (r.key) continue;
+            if (r.key || r.park) continue;
             const nm = String(r.name || '').trim().toLowerCase();
-            if (nm.length < 3 || low.indexOf(nm) < 0) continue;
+            if (nm.length < 4 || low.indexOf(nm) < 0) continue;
             hit = true;
             r.note = note;
             r.redeemable = note !== HB_EXPIRED_NOTE;
         }
         if (hit || note !== HB_EXPIRED_NOTE) return null;
-        const cut = hbSplitCardText(raw.replace(HB_EXPIRED_RE, ' ').replace(/需要帮助.*$/, ' '));
+        const cut = hbSplitCardText(clean);
         const nm = String(cut.name || '').trim();
         if (nm.length < 2 || nm.length > 90) return null;
         return {
@@ -997,8 +1012,10 @@
                 });
                 continue;
             }
+            const it = hbPurItemOf(e, a, null, a);
             seen[id] = 1;
-            out.push(hbPurItemOf(e, a, null, a));
+            if (it.id) seen[it.id] = 1;
+            out.push(it);
         }
         return hbBannerCards(root, out, seen);
     }
@@ -1100,7 +1117,7 @@
             orderName: String(ent.subTitle || 'Humble 游戏库'),
             key: hasKey ? key : '',
             type: String(ent.type || 'steam'),
-            redeemable: !ent.outOfStock && !ent.expired,
+            redeemable: hasKey || (!ent.outOfStock && !ent.expired),
             skipReason: hasKey ? '' : (ent.outOfStock ? '当前无库存'
                 : (ent.expired ? '密钥已过期' : '待刮')),
             raw: {
@@ -1183,8 +1200,10 @@
 
     function hbButtonFor(id, root) {
         const want = String(id || '').toLowerCase();
-        if (!want) return null;
-        for (const b of Array.from((root || document).querySelectorAll('button'))) {
+        if (!want || root === null) return null;
+        const d = root || document;
+        if (!d || !d.querySelectorAll) return null;
+        for (const b of Array.from(d.querySelectorAll('button'))) {
             if (!hbCardBtn(b)) continue;
             const e = hbEntitlementOf(b);
             if (e && String(e.id).toLowerCase() === want) return b;
@@ -1193,10 +1212,13 @@
     }
 
     function hbClickConfirm(root) {
+        if (root === null) return false;
         const d = root || document;
+        if (!d || !d.querySelector) return false;
         const scope = d.querySelector('[role="dialog"], [class*="modal"], [class*="lightbox"]') || d;
         const re = /^\s*(确认|确定|继续|同意|好的|是|Yes|Continue|Confirm|OK|Got it)\s*[.!]?\s*$/i;
         for (const b of Array.from(scope.querySelectorAll('button'))) {
+            if (b.closest && b.closest('#ksd-panel,#ksd-lib,#ksd-settings,#ksd-confirm')) continue;
             if (re.test(String(b.textContent || '').trim())) {
                 try { b.click(); return true; } catch (e) {}
             }
@@ -1212,9 +1234,12 @@
     }
 
     async function hbWaitKeyOf(id, ms, root) {
+        if (root === null) return '';
         const end = Date.now() + (ms || 20000);
+        const d = root || document;
         while (Date.now() < end) {
-            const k = hbKeyFromProps(hbButtonFor(id, root));
+            const k = hbKeyFromProps(hbButtonFor(id, d))
+                || (HB_CONTENT_RE.test(location.pathname) && d === document ? (hbKeysInDom(d)[0] || '') : '');
             if (k) return k;
             await sleep(400);
         }
@@ -1255,7 +1280,7 @@
     const HB_PUR_REV = 2;
     const hbPurEmpty = () => ({
         last: 0, page: 0, done: [], rows: [], pick: [], mode: '', q: [], qi: 0, back: '', jump: 0, miss: 0,
-        gs: 0, ok: 0, bad: 0, frm: 1, at: 0, packs: [], packRev: 1, rev: HB_PUR_REV, pickDim: 'bundle', checked: 0,
+        gs: 0, ok: 0, bad: 0, frm: 1, at: 0, packs: [], packRev: 1, rev: HB_PUR_REV, noKeyRev: 1, pickDim: 'bundle', checked: 0,
         anchor: '', libRev: 0, needFull: 0, total: 0, packRows: [], pageSize: 0,
     });
     const hbPurWhole = (s) => Number(s && s.last || 0) > 0 && (s.done || []).length >= Number(s.last || 0);
@@ -1429,7 +1454,12 @@
 
     function hbPurMerge(dst, src) {
         if (!dst || !src) return dst;
-        if (!dst.key && src.key) dst.key = src.key;
+        if (!dst.key && src.key) {
+            dst.key = src.key;
+            dst.park = '';
+            dst.note = '';
+            dst.redeemable = true;
+        }
         if (src.park && !src.key && !dst.key
             && (!dst.park || (dst.park === 'claim' && (src.park === 'redeemed' || src.park === 'gone')))) {
             dst.park = src.park;
@@ -1534,17 +1564,26 @@
                     const p = hbPathOf(a, d);
                     if (HB_CONTENT_RE.test(p)) return p;
                 }
+                if (n.querySelectorAll) {
+                    const links = Array.from(n.querySelectorAll('a[href]')).filter((x) => HB_CONTENT_RE.test(hbPathOf(x, d)));
+                    if (links.length === 1) return hbPathOf(links[0], d);
+                    if (links.length > 1) break;
+                }
                 n = n.parentElement;
             }
         }
         const nm = String((hbPur.rows.find((r) => r.id === want) || {}).name || '').trim();
         if (nm) {
+            const cands = [];
             for (const a of Array.from(d.querySelectorAll('a[href]'))) {
                 const p = hbPathOf(a, d);
                 if (!HB_CONTENT_RE.test(p)) continue;
                 const t = String(a.textContent || '').replace(/\s+/g, ' ').trim();
-                if (t && (t.indexOf(nm) >= 0 || nm.indexOf(t) >= 0)) return p;
+                if (!t) continue;
+                if (t === nm) return p;
+                if (t.length >= 4 && nm.length >= 4 && (t.indexOf(nm) >= 0 || nm.indexOf(t) >= 0)) cands.push(p);
             }
+            if (cands.length) return cands[0];
         }
         return '';
     }
@@ -1670,16 +1709,17 @@
                         if (n > tail) tail = n;
                     }
                 } catch (e) { items = []; pk = []; cards = []; d = null; }
-                stable = (items.length && items.length === lastLen) ? stable + 1 : 0;
-                lastLen = items.length;
-                if (items.length && ((items.length >= 5 && stable >= 2) || stable >= HB_SETTLE_TICKS)) {
+                const totalFound = items.length + pk.length;
+                stable = (totalFound && totalFound === lastLen) ? stable + 1 : 0;
+                lastLen = totalFound;
+                if (totalFound && ((totalFound >= 5 && stable >= 2) || stable >= HB_SETTLE_TICKS)) {
                     return stop(items, true, pk, cards);
                 }
                 let ready = false;
                 try {
                     ready = !!(d && d.readyState === 'complete' && d.body && d.body.textContent.trim().length > 200);
                 } catch (e) { ready = false; }
-                if (!items.length && quick && ready && Date.now() - t0 > 3500) return stop([], false, pk, cards);
+                if (!totalFound && quick && ready && Date.now() - t0 > 3500) return stop([], false, pk, cards);
                 if (!document.hidden && Date.now() - t0 > life) return stop(items, false, pk, cards);
                 setTimeout(tick, 250);
             };
@@ -1689,7 +1729,13 @@
                 stop([], false, []);
             };
             guard = setTimeout(guardTick, life + 3000);
-            fr.onload = () => setTimeout(tick, 150);
+            let started = false;
+            fr.onload = () => {
+                if (done || started) return;
+                try { if (fr.contentWindow && fr.contentWindow.location.href === 'about:blank') return; } catch (e) {}
+                started = true;
+                setTimeout(tick, 150);
+            };
             fr.src = url;
         });
     }
@@ -1735,16 +1781,21 @@
     }
 
     function hbKeysInDom(root) {
+        if (root === null) return [];
         const d = root || document;
+        if (!d || !d.querySelectorAll) return [];
         const out = [];
         const push = (v) => {
             const s = String(v || '').trim();
             if (HB_KEY_RE.test(s) && out.indexOf(s) < 0) out.push(s);
         };
         try {
-            for (const el of Array.from(d.querySelectorAll('input,textarea'))) push(el.value);
+            for (const el of Array.from(d.querySelectorAll('input,textarea'))) {
+                if (el.closest && el.closest('#ksd-panel,#ksd-lib,#ksd-settings,#ksd-confirm')) continue;
+                push(el.value);
+            }
         } catch (e) {}
-        const cand = /(?<![A-Za-z0-9])(?:[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){2,4}|(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{12,24})(?![A-Za-z0-9])/g;
+        const cand = /(?<![A-Za-z0-9])(?:(?:[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){2,4}|(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){2,4})|(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{12,24})(?![A-Za-z0-9])/g;
         let nodes = [];
         try {
             const w = d.createTreeWalker(d.body || d.documentElement, 4, null);
@@ -1753,6 +1804,7 @@
         for (const n of nodes) {
             const p = n.parentElement;
             if (!p) continue;
+            if (p.closest && p.closest('#ksd-panel,#ksd-lib,#ksd-settings,#ksd-confirm')) continue;
             const tag = String(p.tagName || '').toUpperCase();
             if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
             const t = String(n.nodeValue || '').replace(/\s+/g, ' ').trim();
@@ -1769,6 +1821,7 @@
     }
 
     function hbVisibleText(root) {
+        if (root === null) return '';
         const d = root || document;
         const body = d && d.body;
         if (!body) return '';
@@ -1779,6 +1832,7 @@
                 if (n.nodeType !== 1) continue;
                 const tag = String(n.tagName || '').toUpperCase();
                 if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+                if (n.id && (n.id === 'ksd-panel' || n.id === 'ksd-lib' || n.id === 'ksd-settings' || n.id === 'ksd-confirm')) continue;
                 walk(n);
             }
         };
@@ -1902,9 +1956,9 @@
         });
     }
 
-    async function hbPurRevealOne(id) {
+    async function hbPurRevealOne(id, force) {
         const row = hbPur.rows.find((r) => r.id === id);
-        if (row && !row.key && row.note === HB_NOKEY_NOTE) {
+        if (!force && row && !row.key && row.note === HB_NOKEY_NOTE) {
             log('缺Key：列表已提示暂时不可用');
             const err = new Error('该条目暂时缺 Key');
             err.nokey = true;
@@ -2010,10 +2064,11 @@
         const doc = () => { try { return fr.contentDocument; } catch (e) { return null; } };
         const open = async (path) => {
             const url = HB + path;
-            if (hbPurFrUrl === url) return;
+            if (hbPurFrUrl === url) return true;
             hbPurFrUrl = '';
-            await hbFrameLoad(fr, url, 15000);
-            hbPurFrUrl = url;
+            const ok = await hbFrameLoad(fr, url, 15000);
+            hbPurFrUrl = ok ? url : '';
+            return ok;
         };
         let path = hbPurPathOf(id, true);
         await open(path);
@@ -2071,28 +2126,30 @@
             throw err;
         }
         let btn = hbButtonFor(id, doc());
-        const already = hbKeyFromProps(btn) || (hbKeysInDom(doc())[0] || '');
+        const isContentPage = HB_CONTENT_RE.test(path);
+        const already = hbKeyFromProps(btn) || (isContentPage ? (hbKeysInDom(doc())[0] || '') : '');
         if (already) return already;
-        const noKey = hbNoKeyHit(doc());
+        const noKey = isContentPage ? hbNoKeyHit(doc()) : '';
         if (noKey) {
             log('缺Key：' + noKey);
             const err = new Error('该条目暂时缺 Key');
             err.nokey = true;
             throw err;
         }
-        if (hbExpiredHit(doc())) {
+        if (isContentPage && hbExpiredHit(doc())) {
             const err = new Error('该条目密钥已过期');
             err.expired = true;
             throw err;
         }
         if (!/兑换|Reveal|Redeem|Claim|获取|领取/i.test(String((btn && btn.textContent) || ''))) {
-            const stateOf = hbPageState(doc());
-            if (stateOf === 'redeemed') {
-                const err = new Error('该条目已兑换');
-                err.redeemed = true;
+            const stateOf = isContentPage ? hbPageState(doc()) : '';
+            if (stateOf === 'redeemed' || stateOf === 'gone') {
+                const err = new Error(stateOf === 'gone' ? '页面无内容' : '该条目已兑换');
+                if (stateOf === 'gone') err.gone = true;
+                else err.redeemed = true;
                 throw err;
             }
-            if (HB_CONTENT_RE.test(path) && hbRegionBlocked(doc())) {
+            if (isContentPage && hbRegionBlocked(doc())) {
                 log('地区判定：' + hbRegionHit(doc()));
                 const err = new Error('该条目所在地区不可用');
                 err.region = true;
@@ -2104,16 +2161,18 @@
         const t0 = Date.now();
         let asked = false;
         while (Date.now() - t0 < 20000) {
-            const k = hbKeyFromProps(hbButtonFor(id, doc()));
+            const d = doc();
+            const k = hbKeyFromProps(hbButtonFor(id, d))
+                || (isContentPage ? (hbKeysInDom(d)[0] || '') : '');
             if (k) return k;
-            const nk = hbNoKeyHit(doc());
+            const nk = isContentPage ? hbNoKeyHit(d) : '';
             if (nk) {
                 log('缺Key：' + nk);
                 const err = new Error('该条目暂时缺 Key');
                 err.nokey = true;
                 throw err;
             }
-            if (!asked && Date.now() - t0 > 6000) { asked = true; hbClickConfirm(doc()); }
+            if (!asked && Date.now() - t0 > 6000) { asked = true; hbClickConfirm(d); }
             await sleep(400);
         }
         throw new Error('兑换后没有取到 Key');
@@ -2124,15 +2183,22 @@
         const row = hbPur.rows.find((r) => r.id === id);
         if (key) {
             if (row) { row.key = key; row.park = ''; row.note = ''; }
+            if (row) row.redeemable = true;
             const shown = state.rows.filter((r) => r.orderId === id);
             const seen = new Set(state.freshRows.map(rowKey));
-            for (const r of shown) {
-                r.key = key;
-                if (r.skipReason === HB_REGION_NOTE || r.skipReason === HB_NOKEY_NOTE
-                    || r.skipReason === HB_EXPIRED_NOTE) r.skipReason = '';
-                if (seen.has(rowKey(r))) continue;
-                seen.add(rowKey(r));
-                state.freshRows.push(r);
+            if (shown.length) {
+                for (const r of shown) {
+                    r.key = key;
+                    r.redeemable = true;
+                    if (r.skipReason === HB_REGION_NOTE || r.skipReason === HB_NOKEY_NOTE
+                        || r.skipReason === HB_EXPIRED_NOTE) r.skipReason = '';
+                    if (seen.has(rowKey(r))) continue;
+                    seen.add(rowKey(r));
+                    state.freshRows.push(r);
+                }
+            } else if (row) {
+                const out = hbPurRowOut(row);
+                if (!seen.has(rowKey(out))) state.freshRows.push(out);
             }
             hbPur.ok = Number(hbPur.ok || 0) + 1;
         } else {
@@ -2208,14 +2274,15 @@
         const open = async (p) => {
             const url = HB + p;
             const want = String(p).split('?')[0];
-            if (hbPurFrUrl === url && at().replace(/\/+$/, '').toLowerCase() === want.replace(/\/+$/, '').toLowerCase()) return;
+            if (hbPurFrUrl === url && at().replace(/\/+$/, '').toLowerCase() === want.replace(/\/+$/, '').toLowerCase()) return true;
             hbPurFrUrl = '';
-            await hbFrameLoad(fr, url, 20000);
-            hbPurFrUrl = url;
+            const ok = await hbFrameLoad(fr, url, 20000);
+            hbPurFrUrl = ok ? url : '';
+            return ok;
         };
         let path = (row.reveal && HB_CONTENT_RE.test(row.reveal)) ? row.reveal
             : ((row.path && HB_CONTENT_RE.test(row.path)) ? row.path : hbPurPathOf(id, false));
-        await open(path);
+        if (!(await open(path))) return false;
         try {
             if (HB_GROUP_RE.test(path)) {
                 await hbWaitFor(() => {
@@ -2227,19 +2294,20 @@
                 const next = hbContentInGroup(id, doc());
                 if (!next) return false;
                 path = next;
-                await open(path);
+                if (!(await open(path))) return false;
             }
             const nm = String(row.name || '');
             await hbWaitFor(() => {
                 const d = doc();
                 if (!d || !d.body) return false;
-                return !!hbButtonFor(id, d) || !!hbNameBox(d, nm);
+                return !!hbButtonFor(id, d) || !!hbNameBox(d, nm) || hbPageState(d) === 'gone';
             }, 15000);
         } catch (e) {}
         const now = at().replace(/\/+$/, '');
         const want = String(path).split('?')[0].replace(/\/+$/, '');
         if (!HB_CONTENT_RE.test(now) || (want && now.toLowerCase() !== want.toLowerCase())) return false;
-        const stateOf = hbItemStateIn(doc(), id, row.name);
+        const d = doc();
+        const stateOf = hbItemStateIn(d, id, row.name) || (hbPageState(d) === 'gone' ? 'gone' : '');
         if (stateOf === 'redeemed' || stateOf === 'gone') {
             hbPurPark(id, stateOf, true, HB_PROBE_REV);
             return true;
@@ -2257,6 +2325,7 @@
         const todo = hbPurUnprobed();
         if (!todo.length) return 0;
         const run = typeof probe === 'function' ? probe : hbPurProbeClaim;
+        const epoch = routeEpoch;
         hbPurVerifyRun = true;
         state.busy = true;
         let hit = 0;
@@ -2264,25 +2333,28 @@
         const t0 = Date.now();
         try {
             for (const it of todo) {
-                if (Date.now() - t0 > 75000) break;
+                if (epoch !== routeEpoch || Date.now() - t0 > 75000) break;
                 const row = hbPur.rows.find((r) => r.id === it.id);
                 if (!row || row.park !== 'claim' || hbProbeDone(row)) continue;
                 setStatus('核对待领取 ' + (n + 1) + '/' + todo.length);
                 let hitOne = false;
-                try { hitOne = !!(await run(row.id)); } catch (e) {}
+                let failed = false;
+                try { hitOne = !!(await run(row.id)); } catch (e) { failed = true; }
                 if (hitOne) {
                     if (row.park === 'claim') hbPurPark(row.id, 'redeemed', true);
                     hit++;
                 }
-                row.probed = 1;
-                row.probeRev = HB_PROBE_REV;
+                if (!failed) {
+                    row.probed = 1;
+                    row.probeRev = HB_PROBE_REV;
+                }
                 hbPurSave();
                 n++;
             }
         } finally {
             hbPurVerifyRun = false;
             state.busy = false;
-            if (hbPur.mode !== 'reveal') {
+            if (epoch === routeEpoch && hbPur.mode !== 'reveal') {
                 if (state.rows.length) hbPurShow(hbPur.pick);
             }
         }
@@ -2355,8 +2427,9 @@
         try {
             if (hbPur.frm === 0) { hbPurNavGo(); return; }
             let noPageN = 0;
+            let aborted = false;
             while (hbPur.qi < hbPur.q.length) {
-                if (hbPurAbort) { log('已停止：刮完 ' + hbPur.qi + '/' + hbPur.q.length); break; }
+                if (hbPurAbort) { aborted = true; log('已停止：刮完 ' + hbPur.qi + '/' + hbPur.q.length); break; }
                 const id = hbPur.q[hbPur.qi];
                 const known = hbPur.rows.find((r) => r.id === id) || null;
                 const isClaim = !!(known && known.park === 'claim');
@@ -2420,7 +2493,12 @@
                 renderDetail();
                 if (hbPur.qi < hbPur.q.length) await sleep(600);
             }
-            hbPurFinish();
+            if (aborted) {
+                hbPurSave();
+                if (state.freshRows.length) afterCollect();
+            } else {
+                hbPurFinish();
+            }
         } finally {
             state.busy = false;
             hbPurRun = false;
@@ -2459,7 +2537,8 @@
                     }
                     missed = true;
                 } else {
-                    key = await hbPurRevealOne(id);
+                    const known = hbPur.rows.find((r) => r.id === id);
+                    key = await hbPurRevealOne(id, !!(known && !known.key && known.note === HB_NOKEY_NOTE));
                     if (!key) throw new Error('兑换后没有取到 Key');
                 }
             } catch (e) {
@@ -2475,10 +2554,10 @@
                     hbPurNoRegion(id);
                     missed = true;
                     log('地区不可用，跳过 ' + (hbPur.qi + 1) + '/' + hbPur.q.length);
-                } else if (e.redeemed) {
-                    hbPurPark(id, 'redeemed');
+                } else if (e.redeemed || e.gone) {
+                    hbPurPark(id, e.gone ? 'gone' : 'redeemed');
                     missed = true;
-                    log('跳过 ' + (hbPur.qi + 1) + '/' + hbPur.q.length + '：已兑换');
+                    log('跳过 ' + (hbPur.qi + 1) + '/' + hbPur.q.length + '：' + (e.gone ? '页面无内容' : '已兑换'));
                 } else {
                     log('刮取失败：' + (hbPur.qi + 1) + '/' + hbPur.q.length + ' · ' + e.message);
                 }
@@ -2501,6 +2580,7 @@
     }
 
     async function hbPurResume() {
+        if (SITE.id !== 'humble') return;
         if (hbPur.mode === 'reveal') {
             if (hbPur.frm === 0 && HB_CONTENT_RE.test(location.pathname)) { await hbPurResumeReveal(); return; }
             setStatus('已中断刮取：' + hbPur.qi + '/' + hbPur.q.length + ' · 点「一键刮Key」继续');
@@ -2749,7 +2829,7 @@
             + 'font-weight:' + ((ks && ks.weight) || '700') + ';'
             + 'letter-spacing:' + ((ks && ks.spacing) || '0.5px') + ';'
             + 'color:' + ((ks && ks.color) || '#78983c') + ';';
-        text.addEventListener('click', () => copyToClipboard(key, '已复制 Key'));
+        text.addEventListener('click', () => copyToClipboard(box.getAttribute('data-key') || key, '已复制 Key'));
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ksd-copy';
@@ -2764,7 +2844,7 @@
         btn.addEventListener('click', (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
-            copyToClipboard(key, '已复制 Key');
+            copyToClipboard(box.getAttribute('data-key') || key, '已复制 Key');
         });
         box.appendChild(text);
         box.appendChild(btn);
@@ -2840,7 +2920,9 @@
     const hbLibNoKey = (r) => !hbLibKey(r) && r.note === HB_NOKEY_NOTE;
     const hbLibTodo = (r) => hbLibNeeds(r) || hbLibNoKey(r);
     const hbLibExpired = (r) => !hbLibKey(r) && r.note === HB_EXPIRED_NOTE;
-    const hbLibCounted = (r) => hbLibKey(r) || (r && r.park === 'redeemed') || hbLibExpired(r);
+    const hbLibCounted = (r) => hbLibKey(r)
+        || (r && (r.park === 'redeemed' || r.park === 'gone' || r.park === 'drm' || r.park === 'coupon'))
+        || hbLibExpired(r);
     const hbLibName = (r) => String((r && r.bundle) || '未分组');
 
     function hbLibIndex(force) {
@@ -2855,7 +2937,7 @@
         const byName = new Map();
         const packOf = Object.create(null);
         for (let i = 0; i < packs.length; i++) packOf[packs[i].name] = packs[i];
-        let total = 0, got = 0, need = 0, nokey = 0, expired = 0;
+        let total = 0, got = 0, need = 0, nokey = 0, claim = 0, expired = 0;
         for (let i = 0; i < rows.length; i++) {
             const r = rows[i];
             if (!r) continue;
@@ -2865,19 +2947,22 @@
             const hasKey = hbLibKey(r);
             const isNoKey = !hasKey && r.note === HB_NOKEY_NOTE;
             const isExpired = !hasKey && r.note === HB_EXPIRED_NOTE;
-            const isGot = hasKey || r.park === 'redeemed' || isExpired;
+            const isClaim = !hasKey && r.park === 'claim';
+            const isGot = hasKey || r.park === 'redeemed' || r.park === 'gone'
+                || r.park === 'drm' || r.park === 'coupon' || isExpired;
             const isNeed = !hasKey && r.redeemable !== false && !isNoKey && r.park !== 'claim';
             if (isGot) got++;
             if (isNeed) need++;
             if (isNoKey) nokey++;
+            if (isClaim) claim++;
             if (isExpired) expired++;
             const name = hbLibName(r);
             let g = byName.get(name);
             if (!g) {
                 const p = packOf[name] || null;
                 g = {
-                    name: name, rows: [], got: 0, need: 0, nokey: 0,
-                    packId: p ? p.id : '', page: p ? (p.page || 0) : 0, dd: p ? !!p.dd : false,
+                    name: name, rows: [], got: 0, need: 0, nokey: 0, claim: 0,
+                    packId: p ? p.id : '', page: p ? (p.page || 0) : 0, dd: p ? Number(p.dd) > 0 : false,
                 };
                 byName.set(name, g);
             }
@@ -2885,21 +2970,22 @@
             if (isGot) g.got++;
             if (isNoKey) g.nokey++;
             if (isNeed) g.need++;
+            if (isClaim) g.claim++;
             if (!g.dd && g.packId && r.pack === g.packId) g.dd = true;
         }
         for (let i = 0; i < packs.length; i++) {
             const p = packs[i];
             if (byName.has(p.name)) continue;
             byName.set(p.name, {
-                name: p.name, rows: [], got: 0, need: 0, nokey: 0,
-                packId: p.id, page: p.page || 0, dd: !!p.dd,
+                name: p.name, rows: [], got: 0, need: 0, nokey: 0, claim: 0,
+                packId: p.id, page: p.page || 0, dd: Number(p.dd) > 0,
             });
         }
         hbLibIdx = {
             ver: hbLibVer, rowsRef: rows, rowsLen: rows.length,
             packsRef: packs, packsLen: packs.length,
             byId: byId, byName: byName, bundles: Array.from(byName.values()),
-            counts: { total: total, got: got, need: need, nokey: nokey, expired: expired },
+            counts: { total: total, got: got, need: need, nokey: nokey, claim: claim, expired: expired },
         };
         return hbLibIdx;
     }
@@ -2932,6 +3018,7 @@
         if (hbLibKey(r)) return r.note === HB_EXPIRED_NOTE ? 'warn' : 'ok';
         if (hbLibNoKey(r)) return 'bad';
         if (r.park === 'redeemed') return 'ok';
+        if (r.park === 'claim') return 'info';
         if (hbLibExpired(r) || r.park || r.redeemable === false) return 'dim';
         return 'warn';
     }
@@ -2952,7 +3039,7 @@
         }
         hbPur.total = pos;
         const byId = {};
-        for (const r of hbPur.rows) byId[r.id] = r;
+        for (const p of hbPur.packRows || []) byId[p.id] = p;
         for (const r of hbPur.rows) {
             if (r.src !== 'group') continue;
             const pk = r.pack ? byId[r.pack] : null;
@@ -2988,7 +3075,8 @@
             hbPurMerge(old, it);
             if (it.path && !old.path) old.path = it.path;
             if (it.bundle && (!old.bundle || old.bundle === '未分组')) old.bundle = it.bundle;
-            const keepParked = !old.key && !hbLibKey(it) && (old.park === 'redeemed' || old.park === 'gone');
+            const keepParked = !old.key && !hbLibKey(it)
+                && (old.park === 'redeemed' || old.park === 'gone' || old.note === HB_REGION_NOTE);
             if (!keepParked) {
                 if (it.redeemable !== undefined) old.redeemable = it.redeemable;
                 if (it.note) old.note = it.note;
@@ -3052,6 +3140,7 @@
             setStatus('重建索引 ' + p + '/' + last + ' 页');
             if (pages % 10 === 0) hbPurSave();
         }
+        if (hbLibAbort) stopped = true;
         const rest = [];
         for (const r of hbPur.rows) {
             if (seen[r.id]) continue;
@@ -3060,9 +3149,10 @@
             rest.push(r);
         }
         hbPur.rows = rows.concat(rest);
-        hbPur.last = last;
+        const realLast = (!stopped && probes > 0 && miss > 0) ? Math.max(pages, 1) : last;
+        hbPur.last = realLast;
         hbPur.done = [];
-        for (let p = 1; p <= Math.min(pages, last); p++) hbPur.done.push(p);
+        for (let p = 1; p <= Math.min(pages, realLast); p++) hbPur.done.push(p);
         hbLibReindex();
         hbPur.libRev = HB_LIB_REV;
         hbPur.needFull = stopped ? 1 : 0;
@@ -3076,7 +3166,7 @@
     }
 
     async function hbLibDelta(epoch) {
-        const tail = Math.max(hbPurLastPage(), Number(hbPur.last || 0), 1);
+        let tail = Math.max(hbPurLastPage(), Number(hbPur.last || 0), 1);
         const p1 = await hbPurReadPage(1, tail);
         if (!p1 || !p1.ok || !p1.items.length) {
             log('读不到第 1 页，稍后再试');
@@ -3192,6 +3282,7 @@
         if (!hbPur.rows.length) return;
         if (document.visibilityState === 'hidden') return;
         if (!document.querySelector('a[href*="/home/library/content/"]')) return;
+        hbLibBootNeed = false;
         log('缓存待重建，自动扫描列表');
         hbLibScan();
     }
@@ -3263,7 +3354,7 @@
             const out = [];
             for (const r of hbLibGames()) {
                 if (hbLibKey(r) || r.src === 'group') continue;
-                if ((r.note === HB_NOKEY_NOTE) !== wantNoKey) continue;
+                if (wantNoKey ? (r.note !== HB_NOKEY_NOTE) : !hbLibNeeds(r)) continue;
                 const p = Number(r.page || 0);
                 if (p > 0 && out.indexOf(p) < 0) out.push(p);
             }
@@ -3328,9 +3419,12 @@
         if (!list.length) { log('缓存里还没有包页链接'); return; }
         const yes = await askConfirm('重新读取 ' + list.length + ' 个包页，期间页面需保持前台。', '重读');
         if (!yes) return;
+        if (state.busy || hbLibRun) { log('已有任务在执行，请稍候'); return; }
         const epoch = routeEpoch;
         for (const p of list) p.dd = 0;
         hbPurSave();
+        hbLibRun = true;
+        hbLibAbort = false;
         state.busy = true;
         try {
             const n = await hbLibExpandAll(epoch);
@@ -3338,6 +3432,7 @@
         } catch (e) {
             log('重读失败：' + e.message);
         } finally {
+            hbLibRun = false;
             state.busy = false;
             setStatus('');
             renderStatus();
@@ -3364,10 +3459,14 @@
 
     async function hbLibProbeRow(row) {
         const id = row.id;
+        const frPath = () => {
+            try { return String((hbPurFr && hbPurFr.contentWindow && hbPurFr.contentWindow.location.pathname) || '').replace(/\/+$/, '').toLowerCase(); }
+            catch (e) { return ''; }
+        };
         let path = (row.reveal && HB_CONTENT_RE.test(row.reveal)) ? row.reveal : '';
         if (!path && HB_CONTENT_RE.test(String(row.path || ''))) path = row.path;
         if (!path && row.pack) {
-            await hbLibOpen('/home/library/group/' + row.pack);
+            if (!(await hbLibOpen('/home/library/group/' + row.pack))) return false;
             await hbWaitFor(() => {
                 const d = hbLibDoc();
                 return !!(d && (hbButtonFor(id, d) || hbItemsInDoc(d).length));
@@ -3375,7 +3474,7 @@
             path = hbContentInGroup(id, hbLibDoc());
         }
         if (!path && row.page) {
-            await hbLibOpen('/home/library?page=' + row.page);
+            if (!(await hbLibOpen('/home/library?page=' + row.page))) return false;
             await hbWaitFor(() => hbItemsInDoc(hbLibDoc()).length > 0, 12000);
             const list = hbItemsInDoc(hbLibDoc());
             const hit = list.find((x) => x.id === id) || list.find((x) => x.name === row.name);
@@ -3387,14 +3486,17 @@
             }
         }
         if (!path) return false;
-        await hbLibOpen(path);
+        if (!(await hbLibOpen(path))) return false;
+        const wantPath = String(path).split('?')[0].replace(/\/+$/, '').toLowerCase();
         await hbWaitFor(() => {
+            if (wantPath && frPath() !== wantPath) return false;
             const d = hbLibDoc();
             if (!d || !d.body) return false;
             return !!(hbButtonFor(id, d) || hbKeysInDom(d).length || hbNoKeyHit(d)
                 || hbExpiredHit(d) || hbNameBox(d, row.name));
         }, 15000);
 
+        if (wantPath && frPath() !== wantPath) return false;
         const d = hbLibDoc();
         if (!d) return false;
         const key = hbKeysInDom(d)[0] || hbKeyFromProps(hbButtonFor(id, d));
@@ -3626,6 +3728,7 @@
         if (!todo.length) { log('没有需要详情扫描的条目'); return; }
         const yes = await askConfirm(hbLibQueueText('detail', todo.length), '开始扫描');
         if (!yes) return;
+        if (state.busy || hbLibQueueRun) { log('已有任务在执行，请稍候'); return; }
         await hbLibRunQueue(todo);
     }
 
@@ -3635,6 +3738,7 @@
         if (!todo.length) { log('全库没有待刮或待复查的条目'); return; }
         const yes = await askConfirm(hbLibQueueText('reveal', todo.length), '开始刮 Key');
         if (!yes) return;
+        if (state.busy || hbLibQueueRun) { log('已有任务在执行，请稍候'); return; }
         await hbLibRunQueue(todo);
     }
 
@@ -3659,21 +3763,36 @@
                         row.park = '';
                         row.redeemable = true;
                         ok++;
-                    } else bad++;
+                        hbLibDirty();
+                        libHit(row.id, 'ok');
+                    } else {
+                        bad++;
+                        libHit(row.id, 'fail', '未读到 Key');
+                    }
                 } catch (e) {
                     if (e.nokey) {
                         row.note = HB_NOKEY_NOTE;
                         row.redeemable = true;
+                        hbLibDirty();
+                        libHit(row.id, 'nokey');
                     } else if (e.expired) {
                         row.note = HB_EXPIRED_NOTE;
                         row.redeemable = false;
+                        hbLibDirty();
+                        libHit(row.id, 'fail', '已过期');
                     } else if (e.region) {
                         row.note = HB_REGION_NOTE;
                         row.redeemable = false;
+                        hbLibDirty();
+                        libHit(row.id, 'fail', '地区不可用');
                     } else if (e.redeemed || e.gone) {
                         row.park = e.gone ? 'gone' : 'redeemed';
                         row.note = HB_PARK_NOTE[row.park] || '';
                         row.redeemable = false;
+                        hbLibDirty();
+                        libHit(row.id, 'skip');
+                    } else {
+                        libHit(row.id, 'fail', e.message);
                     }
                     bad++;
                 }
@@ -3732,17 +3851,23 @@
         if (!items.length) return [];
         hbPurAdd(items);
         hbPurSave();
-        state.rows = hbPackRowsOf(items);
+        const byId = new Map();
+        for (const r of hbPur.rows) byId.set(r.id, r);
+        const merged = items.map((it) => byId.get(it.id) || it);
+        state.rows = hbPackRowsOf(merged);
         state.scannedRoute = routeKey(getRoute());
         state.scannedScope = state.scope;
-        return items;
+        return merged;
     }
 
     async function hbPackReveal() {
         if (hbLibQueueRun || hbPurRun || hbLibRun) { log('已有任务在执行，请稍候'); return; }
         if (state.busy) { log('已有任务在执行，请稍候'); return; }
         if (!hbPackRoute()) return;
+        const epoch = routeEpoch;
         state.busy = true;
+        state.freshRows = [];
+        hbPurRun = true;
         hbPurAbort = false;
         let ok = 0;
         let nokey = 0;
@@ -3757,7 +3882,7 @@
             if (!todo.length) { log('这个包没有待刮的条目'); return; }
             log('开始刮 ' + todo.length + ' 个条目');
             for (let i = 0; i < todo.length; i++) {
-                if (hbPurAbort) break;
+                if (hbPurAbort || epoch !== routeEpoch) break;
                 const it = todo[i];
                 const nm = String(it.name || '').slice(0, 18);
                 setStatus('刮 Key ' + (i + 1) + '/' + todo.length + ' · ' + nm);
@@ -3774,14 +3899,17 @@
                 }
                 hbPurSaveSoon();
                 renderStatus();
+                renderDetail();
                 if (i < todo.length - 1) await sleep(600);
             }
         } finally {
+            hbPurRun = false;
             state.busy = false;
             setStatus('');
             hbPurSave();
             renderStatus();
             renderDetail();
+            if (epoch === routeEpoch && state.freshRows.length) afterCollect();
         }
         log((hbPurAbort ? '已停止：' : '刮完 ' + (ok + nokey + bad) + ' 个：')
             + '成功 ' + ok + (nokey ? '，缺Key ' + nokey : '') + (bad ? '，失败 ' + bad : ''));
@@ -3836,6 +3964,7 @@
     function hbLibPass(b) {
         if (hbLibFilter === 'need') return b.need > 0;
         if (hbLibFilter === 'nokey') return b.nokey > 0;
+        if (hbLibFilter === 'claim') return b.claim > 0;
         return true;
     }
 
@@ -3861,6 +3990,7 @@
         if (!b || !b.rows.length) return 'dim';
         if (b.nokey > 0) return 'bad';
         if (b.need > 0) return 'warn';
+        if (b.claim > 0) return 'info';
         if (b.got > 0) return 'ok';
         return 'dim';
     }
@@ -3888,10 +4018,17 @@
         box.classList.toggle('ksd-live', !!hbLibOp && !!text);
     }
 
+    function cssAttrEsc(v) {
+        return String(v || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    }
+
     function libNote(id, text, tone) {
         if (!id) return;
         libMarks[id] = { text: text, tone: tone };
-        const el = document.querySelector('#ksd-lib-list .ksd-lib-row[data-id="' + id + '"] .ksd-lib-right');
+        let el = null;
+        try {
+            el = document.querySelector('#ksd-lib-list .ksd-lib-row[data-id="' + cssAttrEsc(id) + '"] .ksd-lib-right');
+        } catch (e) { return; }
         if (!el) return;
         let s = el.querySelector('.ksd-lib-note');
         if (!s) {
@@ -3958,7 +4095,9 @@
                 + '</button>';
         }).join('');
         box.innerHTML = html || '<div class="ksd-lib-empty">'
-            + (hbLibFilter === 'need' ? '没有带未刮条目的包' : hbLibFilter === 'nokey' ? '没有带缺Key条目的包' : '没有匹配的包')
+            + (hbLibFilter === 'need' ? '没有带未刮条目的包'
+                : hbLibFilter === 'nokey' ? '没有带缺Key条目的包'
+                    : hbLibFilter === 'claim' ? '没有带待领取条目的包' : '没有匹配的包')
             + '</div>';
         const n = document.getElementById('ksd-lib-packs-n');
         if (n) n.textContent = String(list.length);
@@ -3986,7 +4125,7 @@
         if (!url) return '';
         const title = String((r && r.pack) || '')
             ? '新标签打开旧 Choice 包页'
-            : ('新标签打开第 ' + Number(r.page) + ' 页');
+            : (Number((r && r.page) || 0) > 0 ? ('新标签打开第 ' + Number(r.page) + ' 页') : '新标签打开条目页');
         return '<a class="ksd-lib-jump" href="' + escapeHtml(url) + '" target="_blank" rel="noopener"'
             + ' title="' + escapeHtml(title) + '">'
             + '<svg viewBox="0 0 16 16" aria-hidden="true">'
@@ -4026,10 +4165,12 @@
         hbLibChip('ksd-lib-c-got', '已刮 ' + c.got, 'ok', false);
         hbLibChip('ksd-lib-c-need', '未刮 ' + c.need, 'warn', hbLibFilter === 'need');
         hbLibChip('ksd-lib-c-nokey', '缺Key ' + c.nokey, 'bad', hbLibFilter === 'nokey');
+        hbLibChip('ksd-lib-c-claim', '待领取 ' + c.claim, 'info', hbLibFilter === 'claim');
         const b = idx.byName.get(hbLibPick);
         const sub = document.getElementById('ksd-lib-sub');
         if (sub && b && b.rows.length) {
             sub.textContent = b.rows.length + ' 个游戏 · 已刮 ' + b.got + ' · 未刮 ' + b.need
+                + (b.claim ? (' · 待领取 ' + b.claim) : '')
                 + (b.packId && !b.dd ? ' · 点包名检测整包' : '');
         }
         const side = document.getElementById('ksd-lib-packs');
@@ -4056,7 +4197,8 @@
         const row = idx.byId.get(id);
         if (row) {
             const box = document.getElementById('ksd-lib-list');
-            const old = box ? box.querySelector('.ksd-lib-row[data-id="' + id + '"]') : null;
+            let old = null;
+            try { old = box ? box.querySelector('.ksd-lib-row[data-id="' + cssAttrEsc(id) + '"]') : null; } catch (e) { old = null; }
             if (old && old.parentNode) {
                 const tmp = old.ownerDocument.createElement('div');
                 tmp.innerHTML = hbLibRowHtml(row);
@@ -4097,6 +4239,7 @@
         if (sub) {
             sub.textContent = b.rows.length
                 ? (b.rows.length + ' 个游戏 · 已刮 ' + b.got + ' · 未刮 ' + b.need
+                    + (b.claim ? (' · 待领取 ' + b.claim) : '')
                     + (b.packId && !b.dd ? ' · 点包名检测整包' : ''))
                 : '还没检测 · 点一下这个包读取条目';
         }
@@ -4147,6 +4290,7 @@
         hbLibChip('ksd-lib-c-got', '已刮 ' + c.got, 'ok', false);
         hbLibChip('ksd-lib-c-need', '未刮 ' + c.need, 'warn', hbLibFilter === 'need');
         hbLibChip('ksd-lib-c-nokey', '缺Key ' + c.nokey, 'bad', hbLibFilter === 'nokey');
+        hbLibChip('ksd-lib-c-claim', '待领取 ' + c.claim, 'info', hbLibFilter === 'claim');
         const clr = document.getElementById('ksd-lib-q-clr');
         if (clr) clr.hidden = !hbLibQ;
         const all = idx.bundles;
@@ -4184,7 +4328,9 @@
         const next = btns[Math.max(0, Math.min(btns.length - 1, idx + dir))];
         if (!next || next.getAttribute('data-name') === hbLibPick) return;
         next.click();
-        if (next.scrollIntoView) next.scrollIntoView({ block: 'nearest' });
+        const fresh = Array.from(box.querySelectorAll('.ksd-lib-pack'))
+            .find((b) => b.getAttribute('data-name') === hbLibPick);
+        if (fresh && fresh.scrollIntoView) fresh.scrollIntoView({ block: 'nearest' });
     }
 
     function libEl() {
@@ -4203,6 +4349,7 @@
             + '<span class="ksd-lib-chip" id="ksd-lib-c-got"></span>'
             + '<button type="button" class="ksd-lib-chip" id="ksd-lib-c-need" data-lib="chip-filter" data-f="need" title="筛选有未刮"></button>'
             + '<button type="button" class="ksd-lib-chip" id="ksd-lib-c-nokey" data-lib="chip-filter" data-f="nokey" title="筛选有缺Key"></button>'
+            + '<button type="button" class="ksd-lib-chip" id="ksd-lib-c-claim" data-lib="chip-filter" data-f="claim" title="筛选待领取"></button>'
             + '<span class="ksd-lib-gap"></span>'
             + '<span class="ksd-lib-search">' + KSD_ICO.search
             + '<input id="ksd-lib-q" type="search" placeholder="筛选包 / 游戏" autocomplete="off" spellcheck="false">'
@@ -4216,8 +4363,9 @@
             + '<div class="ksd-lib-sideh"><span class="ksd-lib-shl">包 <em id="ksd-lib-packs-n">0</em></span>'
             + '<span class="ksd-lib-fseg" id="ksd-lib-fseg">'
             + '<button class="ksd-on" data-lib="filter" data-f="all">全部</button>'
-            + '<button data-lib="filter" data-f="need">有未刮</button>'
-            + '<button data-lib="filter" data-f="nokey">有缺Key</button>'
+            + '<button data-lib="filter" data-f="need">未刮</button>'
+            + '<button data-lib="filter" data-f="nokey">缺Key</button>'
+            + '<button data-lib="filter" data-f="claim">待领取</button>'
             + '</span></div>'
             + '<div class="ksd-lib-packs" id="ksd-lib-packs"></div>'
             + '<div class="ksd-lib-sidef">按首次扫描顺序 · ↑↓ 切换</div>'
@@ -4321,7 +4469,7 @@
         if (act === 'filter' || act === 'chip-filter') {
             const f = btn.getAttribute('data-f') || 'all';
             if (act === 'chip-filter' && hbLibFilter === f) hbLibFilter = 'all';
-            else hbLibFilter = (f === 'need' || f === 'nokey') ? f : 'all';
+            else hbLibFilter = (f === 'need' || f === 'nokey' || f === 'claim') ? f : 'all';
             hbLibRender();
             return;
         }
@@ -4351,6 +4499,24 @@
         hbLibMenu(false);
         if (act === 'settings') { openSettings(); return; }
         if (act === 'reload-packs') { await hbLibReloadPacks(); return; }
+        if (act === 'copy-lib') {
+            const n = await hbLibCopyAll();
+            libSay(n ? ('已复制全库 ' + n + ' 个 Key') : '全库还没有已刮的 Key');
+            return;
+        }
+        if (act === 'reindex') { await hbLibScan({ full: true }); return; }
+        if (act === 'detail-all') {
+            if (state.busy || hbLibQueueRun) { log('已有任务在执行，请稍候'); return; }
+            libStart();
+            try { await hbLibQueue(); } finally { libDone('详情扫描'); }
+            return;
+        }
+        if (act === 'reveal-all') {
+            if (state.busy || hbLibQueueRun) { log('已有任务在执行，请稍候'); return; }
+            libStart();
+            try { await hbLibRevealAll(); } finally { libDone('全量刮Key'); }
+            return;
+        }
         if (!hbLibPick) { log('先选一个包'); return; }
         hbLibSyncRows();
 
@@ -4365,18 +4531,21 @@
             return;
         }
         if (act === 'refresh') {
+            if (state.busy) { log('已有任务在执行，请稍候'); return; }
             libStart();
             try { await hbLibRefreshBundle(); } finally { libDone('刷新完成'); }
             hbLibRender();
             return;
         }
         if (act === 'act-fresh') {
+            if (state.busy) { log('已有任务在执行，请稍候'); return; }
             libStart();
             try { await doActivateSteam('fresh'); } finally { libDone('Steam 激活'); }
             hbLibRender();
             return;
         }
         if (act === 'act-all') {
+            if (state.busy) { log('已有任务在执行，请稍候'); return; }
             libStart();
             try { await doActivateSteam('all'); } finally { libDone('Steam 激活'); }
             hbLibRender();
@@ -4394,22 +4563,6 @@
             if (n) flashCopyBtn(btn, '整包');
             return;
         }
-        if (act === 'detail-all') {
-            libStart();
-            try { await hbLibQueue(); } finally { libDone('详情扫描'); }
-            return;
-        }
-        if (act === 'reveal-all') {
-            libStart();
-            try { await hbLibRevealAll(); } finally { libDone('全量刮Key'); }
-            return;
-        }
-        if (act === 'copy-lib') {
-            const n = await hbLibCopyAll();
-            libSay(n ? ('已复制全库 ' + n + ' 个 Key') : '全库还没有已刮的 Key');
-            return;
-        }
-        if (act === 'reindex') { await hbLibScan({ full: true }); return; }
     }
 
     function openLib() {
@@ -4500,11 +4653,12 @@
         return digKeyFromRow(tr) || digKeyFromCell(digCellText(tr, digColumns(tr.closest('table')).key));
     }
 
-    function digReadRows(root) {
+    function digReadRows(root, pageOff) {
         const table = digTable(root);
         if (!table) return [];
         const cols = digColumns(table);
         const rows = [];
+        const off = pageOff === undefined ? digPageOffset(location.pathname) : pageOff;
         for (const tr of Array.from(table.querySelectorAll('tr'))) {
             if (tr.querySelector('th')) continue;
             const name = digCellText(tr, cols.name);
@@ -4512,6 +4666,9 @@
             const reveal = tr.querySelector('a[href^="' + DIG_REVEAL_HREF + '"]');
             const key = reveal ? '' : digRowKey(tr);
             const bundle = digCellText(tr, cols.bundle) || 'DailyIndieGame';
+            const noTxt = cols.name !== 0 && cols.bundle !== 0 ? digCellText(tr, 0) : '';
+            const digNo = /^\d+$/.test(noTxt) ? noTxt : '';
+            const uid = 'dig:' + off + ':' + (digNo || rows.length);
             rows.push({
                 name: name,
                 orderId: bundle,
@@ -4520,32 +4677,62 @@
                 type: 'dig',
                 redeemable: !!(reveal || key),
                 skipReason: (reveal || key) ? '' : '无 Key',
+                raw: {
+                    uid: uid,
+                    digNo: digNo,
+                    digReveal: reveal ? String(reveal.getAttribute('href') || '') : '',
+                },
             });
         }
         return rows;
     }
 
-    function digFindRow(name) {
+    function digFindRow(target) {
         const table = digTable();
         if (!table) return null;
+        const isObj = target && typeof target === 'object';
+        const name = isObj ? String(target.name || '') : String(target || '');
+        const wantReveal = isObj && target.raw ? String(target.raw.digReveal || '') : '';
+        const wantNo = isObj && target.raw ? String(target.raw.digNo || '') : '';
         const cols = digColumns(table);
+        const trs = Array.from(table.querySelectorAll('tr')).filter((tr) => !tr.querySelector('th'));
+        if (wantReveal) {
+            for (const tr of trs) {
+                const a = tr.querySelector('a[href^="' + DIG_REVEAL_HREF + '"]');
+                if (a && String(a.getAttribute('href') || '') === wantReveal) return tr;
+            }
+        }
+        if (wantNo && cols.name !== 0 && cols.bundle !== 0) {
+            for (const tr of trs) {
+                if (digCellText(tr, 0) === wantNo && digCellText(tr, cols.name) === name) return tr;
+            }
+        }
+        let exactAny = null;
         let near = null;
-        for (const tr of Array.from(table.querySelectorAll('tr'))) {
-            if (tr.querySelector('th')) continue;
+        for (const tr of trs) {
             const n = digCellText(tr, cols.name);
             if (!n || DIG_HEAD_RE.test(n)) continue;
-            if (n === name) return tr;
-            if (!near && (n.indexOf(name) >= 0 || name.indexOf(n) >= 0)) near = tr;
+            const hasReveal = !!tr.querySelector('a[href^="' + DIG_REVEAL_HREF + '"]');
+            if (n === name) {
+                if (hasReveal) return tr;
+                if (!exactAny) exactAny = tr;
+            } else if (!near && (n.indexOf(name) >= 0 || name.indexOf(n) >= 0)) {
+                near = tr;
+            }
         }
-        return near;
+        return exactAny || near;
     }
 
     function digTriggerReveal(a) {
         const m = /revealKey\(\s*([^,]*?)\s*,\s*([^)]*?)\s*\)/.exec(String(a.getAttribute('href') || ''));
         const fn = W.revealKey;
         if (m && typeof fn === 'function') {
-            fn(Number(m[1]), Number(m[2]));
-            return;
+            const a1 = Number(m[1].replace(/^['"]|['"]$/g, ''));
+            const a2 = Number(m[2].replace(/^['"]|['"]$/g, ''));
+            if (!isNaN(a1) && !isNaN(a2)) {
+                fn(a1, a2);
+                return;
+            }
         }
         try { a.click(); } catch (e) {}
     }
@@ -4605,6 +4792,7 @@
             digCarry.rows.push({
                 name: r.name, orderId: r.orderId, orderName: r.orderName,
                 key: r.key, type: 'dig', redeemable: true, skipReason: '',
+                raw: r.raw && r.raw.uid ? { uid: r.raw.uid } : undefined,
             });
             added++;
         }
@@ -4639,6 +4827,7 @@
 
     let digScanRun = false;
     let digScanAbort = false;
+    let digScanWasAborted = false;
 
     function digPageLinks(root) {
         const map = new Map();
@@ -4646,14 +4835,14 @@
             const href = String(a.getAttribute('href') || '').trim();
             if (!href) continue;
             const path = digPathOf(href);
-            if (!/^\/?account_page_\d+_[^/?#]+\.html$/i.test(path)) continue;
+            if (!/^\/?account_page(?:_\d+_[^/?#]+)?\.html$/i.test(path)) continue;
             const off = digPageOffset(path);
             if (!map.has(off)) map.set(off, href);
         }
         return map;
     }
 
-    async function digFetchPage(href) {
+    async function digFetchPage(href, pageOff) {
         const url = new URL(href, location.href).href;
         const doFetch = (typeof W.fetch === 'function') ? W.fetch : fetch;
         const res = await doFetch.call(W, url, { credentials: 'include', cache: 'no-store' });
@@ -4662,14 +4851,15 @@
         if (!html || html.charAt(0) === '{') return null;
         const doc = new DOMParser().parseFromString(html, 'text/html');
         if (!digTable(doc)) return null;
-        return { rows: digReadRows(doc), links: digPageLinks(doc) };
+        return { rows: digReadRows(doc, pageOff), links: digPageLinks(doc) };
     }
 
     async function digReadAllRows() {
         const curOff = digPageOffset(location.pathname);
-        const curRows = digReadRows(document);
+        const curRows = digReadRows(document, curOff);
         const pages = digPageLinks(document);
         if (!pages.has(curOff)) pages.set(curOff, location.pathname);
+        digScanWasAborted = false;
         if (pages.size <= 1) return curRows;
 
         const epoch = routeEpoch;
@@ -4688,7 +4878,7 @@
                 visited.add(nextOff);
                 setStatus('扫描 ' + done + '/' + pages.size + ' 页');
                 try {
-                    const got = await digFetchPage(pages.get(nextOff));
+                    const got = await digFetchPage(pages.get(nextOff), nextOff);
                     if (epoch !== routeEpoch) return [];
                     if (got) {
                         byPage.set(nextOff, got.rows);
@@ -4703,10 +4893,12 @@
                     fail++;
                 }
                 done++;
+                if (digScanAbort) break;
                 setStatus('扫描 ' + done + '/' + pages.size + ' 页');
                 if (pages.size > visited.size) await sleep(CONFIG.fetchDelay);
             }
         } finally {
+            digScanWasAborted = digScanAbort;
             digScanRun = false;
         }
         if (epoch !== routeEpoch) return [];
@@ -4721,7 +4913,8 @@
                 merged.push(r);
             }
         }
-        if (fail) log('共扫描 ' + byPage.size + ' 页，' + fail + ' 页未读到');
+        if (digScanWasAborted) log('已停止扫描：已读 ' + byPage.size + '/' + pages.size + ' 页');
+        else if (fail) log('共扫描 ' + byPage.size + ' 页，' + fail + ' 页未读到');
         return merged;
     }
 
@@ -4767,7 +4960,7 @@
         orderUrl: () => location.origin + '/account_page.html',
 
         async redeemRow(row) {
-            const tr = digFindRow(row.name);
+            const tr = digFindRow(row);
             if (!tr) throw new Error('页面上找不到该条目，请重新扫描');
             const reveal = tr.querySelector('a[href^="' + DIG_REVEAL_HREF + '"]');
             if (!reveal) {
@@ -4840,6 +5033,7 @@
         for (const kc of Array.from(document.querySelectorAll('.key-container'))) {
             const input = kc.querySelector('input.key-input-field, input[aria-label="reveal-key"], input[aria-label*="key" i]');
             if (input && String(input.value || '').trim()) continue;
+            if (kc.querySelector('.key-deadline-text')) continue;
             const btn = pickRevealButton(kc);
             if (btn) out.push(btn);
         }
@@ -4848,14 +5042,15 @@
 
     function markNonKeyRowsFromDom() {
         const marks = [];
+        const liveNames = new Set();
         for (const kc of Array.from(document.querySelectorAll('.key-container'))) {
-            const input = kc.querySelector('input.key-input-field, input[aria-label="reveal-key"], input[aria-label*="key" i]');
-            if (input && String(input.value || '').trim()) continue;
-            const isVoucher = !!kc.querySelector('.key-deadline-text');
-            if (!isVoucher && pickRevealButton(kc)) continue;
             const host = kc.closest('article, .order-item-details-container') || kc.parentElement;
             const nameEl = host && host.querySelector('.game-name, h4, h3');
             const nm = nameEl ? String(nameEl.textContent || '').trim() : '';
+            const input = kc.querySelector('input.key-input-field, input[aria-label="reveal-key"], input[aria-label*="key" i]');
+            if (input && String(input.value || '').trim()) { if (nm) liveNames.add(nm); continue; }
+            const isVoucher = !!kc.querySelector('.key-deadline-text');
+            if (!isVoucher && pickRevealButton(kc)) { if (nm) liveNames.add(nm); continue; }
             if (nm) marks.push({ name: nm, reason: isVoucher ? '优惠券' : '页面无 Reveal 按钮' });
         }
         if (!marks.length) return 0;
@@ -4864,7 +5059,11 @@
         for (const r of state.rows) {
             if (r.redeemable === false || r.key) continue;
             if (r.name.length < 4) continue;
-            const hit = marks.find((m) => m.name === r.name || m.name.indexOf(r.name) >= 0 || r.name.indexOf(m.name) >= 0);
+            const exact = marks.find((m) => m.name === r.name);
+            let hit = exact || null;
+            if (!hit && !liveNames.has(r.name)) {
+                hit = marks.find((m) => m.name.length >= 4 && (m.name.indexOf(r.name) >= 0 || r.name.indexOf(m.name) >= 0)) || null;
+            }
             if (hit) {
                 r.redeemable = false;
                 r.skipReason = hit.reason;
@@ -4895,16 +5094,21 @@
         let filled = 0;
         for (const r of state.rows) {
             if (r.redeemable === false || r.key) continue;
-            const rn = norm(r.name);
-            const exact = byName.get(rn);
-            let hit = exact ? exact.find((k) => !used.has(k)) : '';
-            if (!hit && rn.length >= 4) {
-                const fuzzy = entries.find((e) => !used.has(e.key) && (e.name.indexOf(rn) >= 0 || rn.indexOf(e.name) >= 0));
-                if (fuzzy) hit = fuzzy.key;
-            }
+            const exact = byName.get(norm(r.name));
+            const hit = exact ? exact.find((k) => !used.has(k)) : '';
             if (!hit) continue;
             r.key = hit;
             used.add(hit);
+            filled++;
+        }
+        for (const r of state.rows) {
+            if (r.redeemable === false || r.key) continue;
+            const rn = norm(r.name);
+            if (rn.length < 4) continue;
+            const fuzzy = entries.find((e) => !used.has(e.key) && e.name.length >= 4 && (e.name.indexOf(rn) >= 0 || rn.indexOf(e.name) >= 0));
+            if (!fuzzy) continue;
+            r.key = fuzzy.key;
+            used.add(fuzzy.key);
             filled++;
         }
         return filled;
@@ -4982,6 +5186,11 @@
             if (domRows) {
                 if (!domRows.length) { log('页面上没有找到 Key 条目'); return false; }
                 state.rows = domRows;
+                if (SITE.id === 'dig' && digScanWasAborted) {
+                    state.scannedScope = '';
+                    state.scannedRoute = '';
+                    return false;
+                }
                 state.scannedScope = state.scope;
                 state.scannedRoute = routeKey(route);
                 return true;
@@ -5041,10 +5250,14 @@
         }
         if (SITE.id === 'humble' && hbNewSite() && route.type === 'group') {
             state.busy = true;
+            const epoch = routeEpoch;
             try {
                 const items = await hbPackLoad();
+                if (epoch !== routeEpoch) return;
                 if (!items.length) { log('这个包没有读到条目'); return; }
                 log('扫描完成：已刮 ' + items.filter((it) => it.key).length + '/' + items.length + ' 个');
+            } catch (e) {
+                log('扫描失败：' + e.message);
             } finally {
                 state.busy = false;
                 renderStatus();
@@ -5274,7 +5487,8 @@
             renderStatus();
             renderDetail();
             syncInlineKeys();
-            if (!paging && epoch === routeEpoch) afterCollect();
+            if (paging) setStatus('正在翻页…');
+            else if (epoch === routeEpoch) afterCollect();
         }
     }
 
@@ -5320,15 +5534,19 @@
                 setStatus('激活 ' + (i + 1) + '/' + queue.length + ' · ' + row.name.slice(0, 20));
                 try {
                     const r = await STEAM.activateOne(row.key);
-                    const good = r.json.success === 1;
+                    const good = !!(r && r.json && r.json.success === 1);
                     if (good) ok++; else fail++;
-                    libNote(row.orderId, good ? '已激活' : '激活失败', good ? 'ok' : 'bad');
-                    libHit(row.orderId, good ? 'ok' : 'fail', good ? '' : '激活失败');
+                    if (SITE.id === 'humble') {
+                        libNote(row.orderId, good ? '已激活' : '激活失败', good ? 'ok' : 'bad');
+                        libHit(row.orderId, good ? 'ok' : 'fail', good ? '' : '激活失败');
+                    }
                     log(row.name + ' · ' + r.text);
                 } catch (e) {
                     fail++;
-                    libNote(row.orderId, '激活失败', 'bad');
-                    libHit(row.orderId, 'fail', '激活失败');
+                    if (SITE.id === 'humble') {
+                        libNote(row.orderId, '激活失败', 'bad');
+                        libHit(row.orderId, 'fail', '激活失败');
+                    }
                     log('激活失败：' + row.name + ' · ' + e.message);
                 }
                 if (i < queue.length - 1) await sleep(CONFIG.steamActivateDelay);
@@ -5365,7 +5583,8 @@
     }
     function pendingRows() { return revealableRows().filter((r) => !r.key); }
     function revealedCount() { return revealableRows().filter((r) => !!r.key).length; }
-    const rowKey = (r) => r.orderId + '\u0000' + (r.group || '') + '\u0000' + r.name;
+    const rowKey = (r) => r.orderId + '\u0000' + (r.group || '') + '\u0000' + r.name
+        + ((r.raw && r.raw.uid) ? '\u0000' + r.raw.uid : '');
 
     function orderUrl(orderId) { return SITE.orderUrl(orderId); }
 
@@ -5477,7 +5696,10 @@
         ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
         document.body.appendChild(ta);
         ta.select();
-        try { document.execCommand('copy'); done(); } catch (e) { log('复制失败，请手动从详情框复制'); }
+        try {
+            if (document.execCommand('copy')) done();
+            else log('复制失败，请手动从详情框复制');
+        } catch (e) { log('复制失败，请手动从详情框复制'); }
         ta.remove();
     }
 
@@ -5579,7 +5801,7 @@
 #ksd-panel .ksd-clogs{margin:0;padding:8px 10px;border-top:1px solid var(--ksd-bd-1);background:#080a0f;color:var(--ksd-fg-3);font:11.5px/1.55 var(--ksd-mono);max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-all}
 #ksd-panel textarea{display:block;width:100%;height:200px;margin:0;padding:10px 12px;border:0;border-radius:0;background:var(--ksd-bg-0);color:var(--ksd-ok);font:12px/1.6 var(--ksd-mono);resize:vertical;white-space:pre;overflow:auto;outline:none}
 #ksd-panel .ksd-res[data-mode="cards"] textarea{display:none}
-#ksd-panel .ksd-res[data-mode="text"] .ksd-cards,#ksd-panel .ksd-res[data-mode="text"] .ksd-clogs{display:none}
+#ksd-panel .ksd-res[data-mode="text"] .ksd-cards,#ksd-panel .ksd-res[data-mode="text"] .ksd-clogs,#ksd-panel .ksd-res[data-mode="text"] .ksd-log-btn{display:none}
 .ksd-keylive{display:block;width:100%;box-sizing:border-box;margin:0;padding:0;border:0;background:transparent}
 .ksd-keylive .ksd-copy:hover{filter:brightness(.94)}
 #ksd-confirm,#ksd-settings,#ksd-lib{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(4,6,10,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .16s ease,visibility .16s ease}
@@ -5635,6 +5857,7 @@
 #ksd-lib .ksd-lib-chip.ksd-lib-ok{background:var(--ksd-ok-bg);border-color:rgba(110,231,168,.2);color:var(--ksd-ok)}
 #ksd-lib .ksd-lib-chip.ksd-lib-warn{background:var(--ksd-warn-bg);border-color:rgba(245,196,105,.22);color:var(--ksd-warn)}
 #ksd-lib .ksd-lib-chip.ksd-lib-bad{background:var(--ksd-bad-bg);border-color:rgba(245,138,138,.22);color:var(--ksd-bad)}
+#ksd-lib .ksd-lib-chip.ksd-lib-info{background:rgba(56,189,248,.13);border-color:rgba(56,189,248,.24);color:#7dd3fc}
 #ksd-lib .ksd-lib-gap{margin-left:auto}
 #ksd-lib .ksd-lib-search{position:relative;display:inline-flex;align-items:center;width:230px;background:var(--ksd-bg-0);border:1px solid var(--ksd-bd-1);border-radius:7px;padding:0 8px;gap:6px;transition:border-color .14s,box-shadow .14s}
 #ksd-lib .ksd-lib-search:focus-within{border-color:var(--ksd-accent);box-shadow:0 0 0 3px var(--ksd-accent-soft)}
@@ -5650,11 +5873,11 @@
 #ksd-lib .ksd-lib-ico{width:30px;height:30px;padding:0;border-color:transparent;background:transparent;color:var(--ksd-fg-2);box-shadow:none}
 #ksd-lib .ksd-lib-ico:hover{background:var(--ksd-bg-2);border-color:var(--ksd-bd-1);color:var(--ksd-fg-1)}
 #ksd-lib .ksd-lib-split{flex:1;display:flex;min-height:0}
-#ksd-lib .ksd-lib-side{flex:0 0 268px;display:flex;flex-direction:column;min-height:0;background:#0d1016;border-right:1px solid var(--ksd-bd-1)}
+#ksd-lib .ksd-lib-side{flex:0 0 284px;display:flex;flex-direction:column;min-height:0;background:#0d1016;border-right:1px solid var(--ksd-bd-1)}
 #ksd-lib .ksd-lib-sideh{display:flex;align-items:center;gap:6px;padding:10px 10px 8px 14px;font-size:11.5px;color:var(--ksd-fg-2);border-bottom:1px solid var(--ksd-bd-1)}
 #ksd-lib .ksd-lib-sideh em{font-style:normal;color:var(--ksd-fg-3);font-variant-numeric:tabular-nums;margin-left:2px}
 #ksd-lib .ksd-lib-fseg{display:inline-flex;margin-left:auto;padding:2px;border-radius:6px;background:var(--ksd-bg-0);border:1px solid var(--ksd-bd-1);gap:1px}
-#ksd-lib .ksd-lib-fseg button{padding:2px 7px;border:0;border-radius:4px;background:transparent;color:var(--ksd-fg-3);font-size:11px;line-height:1.4;box-shadow:none}
+#ksd-lib .ksd-lib-fseg button{padding:2px 6px;border:0;border-radius:4px;background:transparent;color:var(--ksd-fg-3);font-size:11px;line-height:1.4;box-shadow:none;white-space:nowrap}
 #ksd-lib .ksd-lib-fseg button:hover{color:var(--ksd-fg-1);background:var(--ksd-bg-2)}
 #ksd-lib .ksd-lib-fseg button.ksd-on{background:var(--ksd-accent-soft);color:#dcd9ff}
 #ksd-lib .ksd-lib-packs{flex:1;overflow:auto;padding:6px}
@@ -5708,10 +5931,12 @@
 #ksd-lib .ksd-lib-t-ok{color:var(--ksd-ok)}
 #ksd-lib .ksd-lib-t-warn{color:var(--ksd-warn)}
 #ksd-lib .ksd-lib-t-bad{color:var(--ksd-bad)}
+#ksd-lib .ksd-lib-t-info{color:#7dd3fc}
 #ksd-lib .ksd-lib-t-dim{color:var(--ksd-fg-3)}
 #ksd-lib .ksd-lib-dot.ksd-lib-t-ok,#ksd-lib .ksd-lib-pdot.ksd-lib-t-ok{background:var(--ksd-ok)}
 #ksd-lib .ksd-lib-dot.ksd-lib-t-warn,#ksd-lib .ksd-lib-pdot.ksd-lib-t-warn{background:var(--ksd-warn)}
 #ksd-lib .ksd-lib-dot.ksd-lib-t-bad,#ksd-lib .ksd-lib-pdot.ksd-lib-t-bad{background:var(--ksd-bad)}
+#ksd-lib .ksd-lib-dot.ksd-lib-t-info,#ksd-lib .ksd-lib-pdot.ksd-lib-t-info{background:#7dd3fc}
 #ksd-lib .ksd-lib-empty{padding:32px 12px;color:var(--ksd-fg-3);font-size:12.5px;text-align:center}
 #ksd-lib .ksd-lib-menu{position:absolute;right:14px;top:52px;z-index:5;min-width:154px;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:10px;background:var(--ksd-bg-2);border:1px solid var(--ksd-bd-2);box-shadow:0 16px 40px rgba(0,0,0,.62)}
 #ksd-lib .ksd-lib-menu[hidden]{display:none}
@@ -6193,12 +6418,12 @@
         });
         el.addEventListener('input', (ev) => {
             const inp = ev.target;
-            if (!settingsDraft || !inp || !inp.getAttribute) return;
+            if (!settingsDraft || !inp || !inp.getAttribute || inp.type === 'checkbox') return;
             const key = inp.getAttribute('data-cfg');
             if (!key) return;
             if (inp.type === 'number') {
                 const n = parseInt(inp.value, 10);
-                settingsDraft[key] = isNaN(n) ? CONFIG_DEFAULTS[key] : n;
+                settingsDraft[key] = isNaN(n) ? CONFIG_DEFAULTS[key] : Math.max(0, n);
             } else settingsDraft[key] = inp.value;
             syncSettingsDirty();
         });
@@ -6266,6 +6491,7 @@
         if (hbPurRun || hbPurBusy || hbLibRun || hbLibQueueRun) { setSettingsTip('正在扫描，先停止'); return; }
         const yes = await askConfirm('将清空 Humble 扫描缓存，下次扫描重新收集全部页面。', '确认清空');
         if (!yes) { setSettingsTip('已取消'); return; }
+        if (hbPurRun || hbPurBusy || hbLibRun || hbLibQueueRun) { setSettingsTip('正在扫描，先停止'); return; }
         if (btn) btn.disabled = true;
         hbPurClear();
         syncHbCacheText();
@@ -6292,12 +6518,14 @@
     function applySettings() {
         if (!settingsDraft) return;
         for (const k of PERSIST_KEYS) CONFIG[k] = settingsDraft[k];
+        STEAM.sessionId = CONFIG.steamSessionId || '';
         saveConfig();
         closeSettings();
         refreshUI();
     }
 
     function setScope(scope) {
+        if (state.busy) { log('已有任务在执行，请稍候再切换范围'); return; }
         const next = (scope === 'all') ? 'all' : 'page';
         const changed = state.scope !== next;
         state.scope = next;
@@ -6437,7 +6665,7 @@
         const older = olderRevealed();
         const skipped = skippedRows();
         const sig = pending.length + ':' + fresh.length + ':' + older.length + ':' + skipped.length
-            + ':' + state.rows.map((r) => r.key || r.skipReason || '').join('|');
+            + ':' + state.rows.map((r) => (r.orderId || '') + '\u0001' + (r.name || '') + '\u0001' + (r.key || r.skipReason || '')).join('|');
         if (sig === lastCardsSig) return;
         lastCardsSig = sig;
         if (chips) {
@@ -6634,6 +6862,12 @@
             hbPurFlush();
             if (uiObs) { uiObs.disconnect(); uiObs = null; }
         });
+        window.addEventListener('pageshow', (ev) => {
+            if (ev && ev.persisted) {
+                startUiObserver();
+                scheduleUI(40);
+            }
+        });
     }
 
     initGlobals();
@@ -6652,15 +6886,16 @@
     window.addEventListener('popstate', () => scheduleUI(50));
     window.addEventListener('hashchange', () => scheduleUI(50));
     try {
-        const _push = history.pushState.bind(history);
-        history.pushState = function () {
-            const r = _push.apply(history, arguments);
+        const hist = (W && W.history) ? W.history : history;
+        const _push = hist.pushState.bind(hist);
+        hist.pushState = function () {
+            const r = _push.apply(hist, arguments);
             scheduleUI(70);
             return r;
         };
-        const _replace = history.replaceState.bind(history);
-        history.replaceState = function () {
-            const r = _replace.apply(history, arguments);
+        const _replace = hist.replaceState.bind(hist);
+        hist.replaceState = function () {
+            const r = _replace.apply(hist, arguments);
             scheduleUI(70);
             return r;
         };
