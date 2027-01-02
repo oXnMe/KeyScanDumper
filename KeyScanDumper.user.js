@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeyScanDumper
 // @namespace    https://github.com/oXnMe
-// @version      1.3.10
+// @version      1.4.0
 // @description  一键刮 Key + Steam 批量激活：Fanatical、Humble 与 DailyIndieGame 通用，扫描待刮条目、批量刮取、按订单汇总可复制清单
 // @author       oXnMe
 // @license      MIT
@@ -1368,6 +1368,9 @@
             r.note = HB_PARK_NOTE[p] || '';
             r.redeemable = false;
         }
+        for (const r of hbPur.rows) {
+            if (r.gotAt && Date.now() - Number(r.gotAt) >= FRESH_KEY_TTL) delete r.gotAt;
+        }
         if (Date.now() - Number(hbPur.at || 0) > HB_PUR_TTL && !hbPurWhole(hbPur)) {
             hbPur.done = [];
             hbPur.packs = [];
@@ -1459,6 +1462,7 @@
             dst.park = '';
             dst.note = '';
             dst.redeemable = true;
+            if (src.gotAt) dst.gotAt = src.gotAt;
         }
         if (src.park && !src.key && !dst.key
             && (!dst.park || (dst.park === 'claim' && (src.park === 'redeemed' || src.park === 'gone')))) {
@@ -2182,8 +2186,12 @@
         if (!Array.isArray(state.freshRows)) state.freshRows = [];
         const row = hbPur.rows.find((r) => r.id === id);
         if (key) {
+            const wasNew = !!(row && !HB_KEY_RE.test(String(row.key || '')));
             if (row) { row.key = key; row.park = ''; row.note = ''; }
-            if (row) row.redeemable = true;
+            if (row) {
+                row.redeemable = true;
+                if (wasNew) row.gotAt = Date.now();
+            }
             const shown = state.rows.filter((r) => r.orderId === id);
             const seen = new Set(state.freshRows.map(rowKey));
             if (shown.length) {
@@ -2896,6 +2904,7 @@
     let hbLibPick = '';
     let hbLibQ = '';
     let hbLibFilter = 'all';
+    const hbLibPin = new Set();
     let hbLibRun = false;
     let hbLibAbort = false;
     let hbLibQueueRun = false;
@@ -3756,12 +3765,14 @@
                 const row = todo[i];
                 setStatus('详情扫描 ' + (i + 1) + '/' + todo.length + ' · ' + row.name.slice(0, 18));
                 try {
+                    const wasNew = !hbLibKey(row);
                     const key = await hbPurRevealInFrame(row.id, true);
                     if (key) {
                         row.key = key;
                         row.note = '';
                         row.park = '';
                         row.redeemable = true;
+                        if (wasNew) row.gotAt = Date.now();
                         ok++;
                         hbLibDirty();
                         libHit(row.id, 'ok');
@@ -3962,9 +3973,9 @@
     }
 
     function hbLibPass(b) {
-        if (hbLibFilter === 'need') return b.need > 0;
-        if (hbLibFilter === 'nokey') return b.nokey > 0;
-        if (hbLibFilter === 'claim') return b.claim > 0;
+        if (hbLibFilter === 'need') return b.need > 0 || hbLibPin.has(b.name);
+        if (hbLibFilter === 'nokey') return b.nokey > 0 || hbLibPin.has(b.name);
+        if (hbLibFilter === 'claim') return b.claim > 0 || hbLibPin.has(b.name);
         return true;
     }
 
@@ -4138,12 +4149,17 @@
         const status = hbLibStatus(r);
         const tone = hbLibTone(r);
         const key = hbLibKey(r) ? String(r.key) : '';
+        const freshAge = key ? freshAgeText(r.gotAt) : '';
+        const freshTag = freshAge
+            ? '<span class="ksd-lib-fresh" title="新刮开，满 24 小时自动清除">新 · ' + escapeHtml(freshAge) + '</span>'
+            : '';
         const mk = libMarks[r.id]
             ? '<span class="ksd-lib-note ksd-lib-t-' + libMarks[r.id].tone + '">'
                 + escapeHtml(libMarks[r.id].text) + '</span>'
             : '';
         const right = key
             ? mk
+                + freshTag
                 + (r.note ? '<span class="ksd-lib-st ksd-lib-t-warn">' + escapeHtml(r.note) + '</span>' : '')
                 + '<code class="ksd-lib-key" data-lib="copy-key" data-key="' + escapeHtml(key) + '" title="点击复制：' + escapeHtml(key) + '">' + escapeHtml(key) + '</code>'
                 + '<button class="ksd-lib-copy" data-lib="copy-key" data-key="' + escapeHtml(key) + '">复制</button>'
@@ -4467,6 +4483,7 @@
             return;
         }
         if (act === 'filter' || act === 'chip-filter') {
+            hbLibPin.clear();
             const f = btn.getAttribute('data-f') || 'all';
             if (act === 'chip-filter' && hbLibFilter === f) hbLibFilter = 'all';
             else hbLibFilter = (f === 'need' || f === 'nokey' || f === 'claim') ? f : 'all';
@@ -4479,6 +4496,7 @@
             hbLibPick = name;
             const b = hbLibIndex().byName.get(name);
             if (b && b.packId && !b.dd && !state.busy) {
+                if (hbLibFilter !== 'all') hbLibPin.add(name);
                 hbLibSyncRows();
                 hbLibRender();
                 await hbLibDetect(b);
@@ -4507,12 +4525,14 @@
         if (act === 'reindex') { await hbLibScan({ full: true }); return; }
         if (act === 'detail-all') {
             if (state.busy || hbLibQueueRun) { log('已有任务在执行，请稍候'); return; }
+            if (hbLibFilter !== 'all' && hbLibPick) hbLibPin.add(hbLibPick);
             libStart();
             try { await hbLibQueue(); } finally { libDone('详情扫描'); }
             return;
         }
         if (act === 'reveal-all') {
             if (state.busy || hbLibQueueRun) { log('已有任务在执行，请稍候'); return; }
+            if (hbLibFilter !== 'all' && hbLibPick) hbLibPin.add(hbLibPick);
             libStart();
             try { await hbLibRevealAll(); } finally { libDone('全量刮Key'); }
             return;
@@ -4523,6 +4543,7 @@
         if (act === 'reveal') {
             if (state.busy) { log('已有任务在执行'); return; }
             if (!hbPurRevealStart()) return;
+            if (hbLibFilter !== 'all') hbLibPin.add(hbLibPick);
             libStart();
             const done = hbPurRevealRun();
             hbLibRender();
@@ -4532,6 +4553,7 @@
         }
         if (act === 'refresh') {
             if (state.busy) { log('已有任务在执行，请稍候'); return; }
+            if (hbLibFilter !== 'all') hbLibPin.add(hbLibPick);
             libStart();
             try { await hbLibRefreshBundle(); } finally { libDone('刷新完成'); }
             hbLibRender();
@@ -4583,6 +4605,7 @@
     function closeLib() {
         const el = document.getElementById('ksd-lib');
         if (el) el.classList.remove('ksd-open');
+        hbLibPin.clear();
         hbLibMenu(false);
     }
 
@@ -5296,6 +5319,7 @@
                 if (epoch !== routeEpoch) return;
                 row.key = key;
                 state.freshRows.push(row);
+                markFreshKeyTime(row);
                 if (SITE.id === 'dig' && state.scope === 'all') {
                     digCarry.fresh.push(row);
                     digCarry.at = Date.now();
@@ -5319,6 +5343,7 @@
         const added = fillKeysFromDom();
         if (!added) return 0;
         state.freshRows = state.rows.filter((r) => r.key && !hadKey.has(rowKey(r)));
+        for (const r of state.freshRows) markFreshKeyTime(r);
         renderStatus();
         renderDetail();
         return added;
@@ -5371,6 +5396,7 @@
             state.scannedScope = state.scope;
             state.scannedRoute = routeKey(route);
             state.freshRows = state.rows.filter((r) => r.key && !hadKey.has(rowKey(r)));
+            for (const r of state.freshRows) markFreshKeyTime(r);
 
             const got = revealedCount();
             const pending = pendingRows().length;
@@ -5585,6 +5611,63 @@
     function revealedCount() { return revealableRows().filter((r) => !!r.key).length; }
     const rowKey = (r) => r.orderId + '\u0000' + (r.group || '') + '\u0000' + r.name
         + ((r.raw && r.raw.uid) ? '\u0000' + r.raw.uid : '');
+
+    const STORE_FRESH_KEYS = 'ksd_fresh_keys_v1';
+    const FRESH_KEY_TTL = 24 * 60 * 60 * 1000;
+    let freshKeyMap = null;
+
+    function loadFreshKeys() {
+        if (freshKeyMap) return freshKeyMap;
+        let v = null;
+        try { v = JSON.parse(gmGet(STORE_FRESH_KEYS, '{}') || '{}'); } catch (e) { v = null; }
+        freshKeyMap = {};
+        if (v && typeof v === 'object') {
+            const now = Date.now();
+            for (const k of Object.keys(v)) {
+                const ts = Number(v[k] || 0);
+                if (ts > 0 && now - ts < FRESH_KEY_TTL) freshKeyMap[k] = ts;
+            }
+        }
+        return freshKeyMap;
+    }
+
+    function saveFreshKeys() {
+        if (!freshKeyMap) return;
+        const now = Date.now();
+        const entries = Object.entries(freshKeyMap)
+            .filter((e) => e[1] > 0 && now - e[1] < FRESH_KEY_TTL)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 500);
+        freshKeyMap = Object.fromEntries(entries);
+        try { gmSet(STORE_FRESH_KEYS, JSON.stringify(freshKeyMap)); } catch (e) {}
+    }
+
+    function markFreshKeyTime(r) {
+        if (!r) return;
+        const map = loadFreshKeys();
+        const k = SITE.id + '\u0000' + rowKey(r);
+        if (map[k] && Date.now() - map[k] < FRESH_KEY_TTL) return;
+        map[k] = Date.now();
+        saveFreshKeys();
+    }
+
+    function freshTimeOf(r) {
+        if (!r) return 0;
+        const map = loadFreshKeys();
+        const ts = Number(map[SITE.id + '\u0000' + rowKey(r)] || 0);
+        return (ts > 0 && Date.now() - ts < FRESH_KEY_TTL) ? ts : 0;
+    }
+
+    function freshAgeText(ts) {
+        const t = Number(ts || 0);
+        if (!t) return '';
+        const diff = Date.now() - t;
+        if (diff < 0 || diff >= FRESH_KEY_TTL) return '';
+        const mins = Math.floor(diff / 60000);
+        if (mins < 1) return '刚刚';
+        if (mins < 60) return mins + '分钟前';
+        return Math.floor(mins / 60) + '小时前';
+    }
 
     function orderUrl(orderId) { return SITE.orderUrl(orderId); }
 
@@ -5925,6 +6008,7 @@
 #ksd-lib .ksd-lib-key:hover{border-color:rgba(110,231,168,.48);background:var(--ksd-ok-bg)}
 #ksd-lib .ksd-lib-copy{padding:3px 9px;font-size:11.5px;min-width:48px}
 #ksd-lib .ksd-lib-st{font-size:11.5px;white-space:nowrap;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.04)}
+#ksd-lib .ksd-lib-fresh{font-size:10.5px;font-weight:500;white-space:nowrap;padding:1px 6px;border-radius:999px;background:var(--ksd-ok-bg);border:1px solid rgba(110,231,168,.24);color:var(--ksd-ok);font-variant-numeric:tabular-nums}
 #ksd-lib .ksd-lib-note{margin-right:4px;font-size:11.5px;font-weight:500;white-space:nowrap}
 #ksd-lib .ksd-lib-grp{display:inline-flex;align-items:center;gap:6px}
 #ksd-lib .ksd-lib-grp[hidden]{display:none}
@@ -6689,9 +6773,12 @@
             for (const r of list) {
                 const key = r.key ? String(r.key) : '';
                 const isFresh = key && freshSet.has(rowKey(r));
+                const freshAge = key ? freshAgeText(freshTimeOf(r)) : '';
                 const tone = key ? 'ok' : (r.redeemable === false ? 'dim' : 'warn');
                 const right = key
-                    ? (isFresh ? '<span class="ksd-rchip ksd-rchip-ok">新</span>' : '')
+                    ? ((isFresh || freshAge)
+                        ? '<span class="ksd-rchip ksd-rchip-ok" title="新刮开，满 24 小时自动清除">' + escapeHtml(freshAge ? ('新 · ' + freshAge) : '新') + '</span>'
+                        : '')
                         + '<code class="ksd-ckey" data-card-copy="' + escapeHtml(key) + '" title="点击复制">' + escapeHtml(key) + '</code>'
                         + '<button type="button" class="ksd-ccopy" data-card-copy="' + escapeHtml(key) + '">复制</button>'
                     : '<span class="ksd-cst' + (tone === 'warn' ? ' ksd-cst-warn' : '') + '">'
